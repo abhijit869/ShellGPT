@@ -1,4 +1,10 @@
-import { buildScopedEnv, killProcessTree } from '@shellgpt/sandbox';
+import {
+  buildScopedEnv,
+  killProcessTree,
+  inspectExecutable,
+  captureWorkspaceSnapshot,
+  diffWorkspaceSnapshots,
+} from '@shellgpt/sandbox';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -27,6 +33,7 @@ export interface AntigravityTaskParameters {
     additionalDirs?: string[];
     allowDelegationToCodex?: boolean;
     onStreamEvent?: (event: { type: string; text?: string; raw?: unknown }) => void;
+    onToolEvent?: (event: { phase: 'requested' | 'completed'; name: string; args: Record<string, unknown> }) => void;
     signal?: AbortSignal;
 }
 
@@ -67,65 +74,8 @@ export interface AntigravityStatus {
   availableModels: string[];
   supportsStreaming: boolean;
   supportsAcp: boolean;
+  sandboxIsolatedHome?: boolean;
   diagnostic: string;
-}
-
-function captureWorkspaceSnapshot(rootDir: string): Map<string, string> {
-  const snap = new Map<string, string>();
-  const skipDirs = new Set(['.git', 'node_modules', '__pycache__', '.shellgpt', 'dist']);
-
-  const walk = (dir: string, depth = 0): void => {
-    if (depth > 6) return;
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (skipDirs.has(e.name)) continue;
-      const full = path.join(dir, e.name);
-      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
-      if (e.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (e.isFile()) {
-        try {
-          const stat = fs.statSync(full);
-          if (stat.size <= 512 * 1024) {
-            const hash = crypto
-              .createHash('sha256')
-              .update(fs.readFileSync(full))
-              .digest('hex');
-            snap.set(rel, hash);
-          } else {
-            snap.set(rel, `${stat.size}:${stat.mtimeMs}`);
-          }
-        } catch {
-          // Ignore
-        }
-      }
-    }
-  };
-  walk(rootDir);
-  return snap;
-}
-
-function diffWorkspaceSnapshots(
-  before: Map<string, string>,
-  after: Map<string, string>,
-): string[] {
-  const changed: string[] = [];
-  for (const [rel, hash] of after.entries()) {
-    if (before.get(rel) !== hash) {
-      changed.push(rel);
-    }
-  }
-  for (const rel of before.keys()) {
-    if (!after.has(rel)) {
-      changed.push(rel);
-    }
-  }
-  return changed.sort();
 }
 
 const DELEGATION_SCHEMA = {
@@ -263,6 +213,24 @@ export class AntigravityAdapter implements AgentRuntime {
     return session;
   }
 
+  public getLoginInstructions(): {
+    command: string;
+    args: string[];
+    envHint: string;
+    instructions: string;
+  } {
+    const bin = this.resolveBinaryPath() || this.binaryHint;
+    const customHome = process.env.ANTIGRAVITY_HOME;
+    return {
+      command: bin,
+      args: ['acp', '--login'],
+      envHint: customHome ? `ANTIGRAVITY_HOME=${customHome}` : 'default ~/.gemini/antigravity-cli',
+      instructions: customHome
+        ? `HOME=${customHome} ${bin} acp --login`
+        : `${bin} acp --login (run in an interactive host terminal with writable ~/.gemini/antigravity-cli)`,
+    };
+  }
+
   public async resumeSession(sessionId: string): Promise<AgentSession | undefined> {
     return this.sessions.get(sessionId);
   }
@@ -282,8 +250,9 @@ export class AntigravityAdapter implements AgentRuntime {
   }
 
   /**
-   * Prepare a private, secret-scrubbed execution environment. If ~/.gemini/antigravity-cli is
-   * mounted read-only in a sandbox, allocate a private temporary HOME instead of a shared path.
+   * Prepare a private, secret-scrubbed execution environment. Supports explicit user-controlled
+   * `ANTIGRAVITY_HOME` when writable; if `~/.gemini/antigravity-cli` is read-only in a sandbox,
+   * allocates a private temporary HOME without copying host application credentials.
    */
   private prepareExecutionEnv(): NodeJS.ProcessEnv {
     const denyNetwork = this.permissions
@@ -295,7 +264,28 @@ export class AntigravityAdapter implements AgentRuntime {
       'XDG_DATA_HOME',
       'XDG_CACHE_HOME',
       'ANTIGRAVITY_MODEL',
+      'ANTIGRAVITY_HOME',
     ];
+
+    const customHome = process.env.ANTIGRAVITY_HOME;
+    if (customHome) {
+      try {
+        const resolvedCustom = path.resolve(customHome);
+        fs.mkdirSync(path.join(resolvedCustom, '.gemini', 'antigravity-cli'), {
+          recursive: true,
+          mode: 0o700,
+        });
+        fs.accessSync(resolvedCustom, fs.constants.W_OK);
+        return buildScopedEnv({
+          allowedEnvNames: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'ANTIGRAVITY_MODEL'],
+          isolatedHome: resolvedCustom,
+          isolatedTmp: this.fallbackHomeDir,
+          denyNetwork,
+        });
+      } catch {
+        // Fall through to standard / isolated temp home
+      }
+    }
 
     const defaultCliDir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
     try {
@@ -315,16 +305,6 @@ export class AntigravityAdapter implements AgentRuntime {
       }
       const fallbackGemini = path.join(this.fallbackHomeDir, '.gemini');
       fs.mkdirSync(path.join(fallbackGemini, 'antigravity-cli'), { recursive: true, mode: 0o700 });
-      const srcConfig = path.join(os.homedir(), '.gemini', 'config');
-      const dstConfig = path.join(fallbackGemini, 'config');
-      try {
-        const srcStat = fs.lstatSync(srcConfig);
-        if (!srcStat.isSymbolicLink() && !fs.existsSync(dstConfig)) {
-          fs.cpSync(srcConfig, dstConfig, { recursive: true, dereference: false });
-        }
-      } catch {
-        // Ignore missing or unreadable config
-      }
       return buildScopedEnv({
         allowedEnvNames: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'ANTIGRAVITY_MODEL'],
         isolatedHome: this.fallbackHomeDir,
@@ -335,28 +315,11 @@ export class AntigravityAdapter implements AgentRuntime {
   }
 
   public resolveBinaryPath(): string | undefined {
-    const candidates = [
-      this.binaryHint,
+    const probed = inspectExecutable(this.binaryHint, [
       '/home/codespace/.local/bin/agy',
       '/usr/local/bin/agy',
-    ];
-    for (const c of candidates) {
-      try {
-        if (path.isAbsolute(c)) {
-          if (fs.existsSync(c)) return c;
-        } else {
-          const found = execFileSync('which', [c], {
-            env: buildScopedEnv(),
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-          }).trim();
-          if (found && fs.existsSync(found)) return found;
-        }
-      } catch {
-        continue;
-      }
-    }
-    return undefined;
+    ]);
+    return probed.executable ? probed.binaryPath : undefined;
   }
 
   public async getStatus(): Promise<AntigravityStatus> {
@@ -443,8 +406,50 @@ export class AntigravityAdapter implements AgentRuntime {
       availableModels,
       supportsStreaming: true,
       supportsAcp: true,
+      sandboxIsolatedHome: Boolean(this.fallbackHomeDir && env.HOME === this.fallbackHomeDir),
       diagnostic,
     };
+  }
+
+  /**
+   * Probes the supervised Python sidecar (`services/antigravity-sidecar/sidecar.py`) over stdio JSON-RPC.
+   */
+  public probeSidecar(): { ok: boolean; sdkAvailable: boolean; detail: string } {
+    const candidates = [
+      path.resolve(this.workspaceDir, 'services', 'antigravity-sidecar', 'sidecar.py'),
+      path.resolve(import.meta.dirname, '..', '..', '..', 'services', 'antigravity-sidecar', 'sidecar.py'),
+    ];
+    const sidecarPath = candidates.find((p) => fs.existsSync(p));
+    if (!sidecarPath) {
+      return { ok: false, sdkAvailable: false, detail: 'sidecar.py not found in workspace' };
+    }
+    try {
+      const req = JSON.stringify({ id: 'probe_1', method: 'status', params: {} }) + '\n';
+      const out = execFileSync('python3', [sidecarPath], {
+        input: req,
+        env: buildScopedEnv({ allowedEnvNames: ['HOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CONDA_PREFIX'] }),
+        encoding: 'utf8',
+        timeout: 4000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }).trim();
+      const firstLine = out.split(/\r?\n/)[0] || '{}';
+      const parsed = JSON.parse(firstLine) as {
+        result?: { sdk_available?: boolean; cli_installed?: boolean; cli_path?: string };
+      };
+      return {
+        ok: Boolean(parsed.result),
+        sdkAvailable: Boolean(parsed.result?.sdk_available),
+        detail: parsed.result?.sdk_available
+          ? 'Antigravity Python SDK sidecar active'
+          : `Antigravity Python SDK not installed; sidecar responds cleanly over JSON-RPC (cli_installed=${Boolean(parsed.result?.cli_installed)})`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        sdkAvailable: false,
+        detail: `Sidecar probe failed: ${(err as Error).message}`,
+      };
+    }
   }
 
   public cancelTask(taskId: string): boolean {
@@ -583,33 +588,58 @@ export class AntigravityAdapter implements AgentRuntime {
 
       let stdout = '';
       let stderr = '';
+      let stdoutLineBuf = '';
+
+      const handleAgyLine = (line: string): void => {
+        try {
+          const ev = JSON.parse(line) as Record<string, unknown>;
+          const evType = String(ev.event || ev.type || 'message');
+          const msgObj =
+            typeof ev.message === 'object' && ev.message !== null
+              ? (ev.message as Record<string, unknown>)
+              : undefined;
+          const deltaText =
+            typeof ev.delta === 'string'
+              ? ev.delta
+              : typeof ev.text === 'string'
+                ? ev.text
+                : typeof msgObj?.content === 'string'
+                  ? msgObj.content
+                  : undefined;
+
+          if (evType === 'tool_call' || evType === 'tool_use' || evType === 'tool_result') {
+            const toolName = String(ev.tool || ev.name || 'tool');
+            const toolArgs =
+              (typeof ev.arguments === 'object' && ev.arguments !== null
+                ? (ev.arguments as Record<string, unknown>)
+                : typeof ev.input === 'object' && ev.input !== null
+                  ? (ev.input as Record<string, unknown>)
+                  : {}) || {};
+            params.onToolEvent?.({
+              phase: evType === 'tool_result' ? 'completed' : 'requested',
+              name: toolName,
+              args: toolArgs,
+            });
+          }
+
+          params.onStreamEvent?.({
+            type: evType,
+            text: deltaText,
+            raw: ev,
+          });
+        } catch {
+          // Safely ignore non-JSON log lines
+        }
+      };
 
       child.stdout.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8');
         stdout += text;
-        for (const line of text.split(/\r?\n/).filter(Boolean)) {
-          try {
-            const ev = JSON.parse(line) as Record<string, unknown>;
-            const msgObj =
-              typeof ev.message === 'object' && ev.message !== null
-                ? (ev.message as Record<string, unknown>)
-                : undefined;
-            const deltaText =
-              typeof ev.delta === 'string'
-                ? ev.delta
-                : typeof ev.text === 'string'
-                  ? ev.text
-                  : typeof msgObj?.content === 'string'
-                    ? msgObj.content
-                    : undefined;
-            params.onStreamEvent?.({
-              type: String(ev.event || 'message'),
-              text: deltaText,
-              raw: ev,
-            });
-          } catch {
-            // Partial line
-          }
+        stdoutLineBuf += text;
+        const lines = stdoutLineBuf.split(/\r?\n/);
+        stdoutLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim()) handleAgyLine(line);
         }
       });
 
@@ -626,6 +656,7 @@ export class AntigravityAdapter implements AgentRuntime {
       child.stdin.end();
 
       child.on('close', (code) => {
+        if (stdoutLineBuf.trim()) handleAgyLine(stdoutLineBuf);
         if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -812,16 +843,32 @@ export class AntigravityAdapter implements AgentRuntime {
       timestamp: now(),
     });
 
+    const existingSession = this.sessions.get(task.sessionId);
+    const streamedToolKeys = new Set<string>();
+
     const rawRes = await this.executeLegacyTask({
       taskId: task.taskId,
       prompt: task.prompt,
       systemInstructions: task.systemInstructions,
       model: task.model,
       readOnly: task.readOnly,
-      conversationId: task.sessionId,
+      conversationId: existingSession?.externalThreadId,
       allowDelegationToCodex: task.allowSubagentDelegation ?? true,
       signal: task.signal,
+      onToolEvent: (tev) => {
+        streamedToolKeys.add(`${tev.phase}:${tev.name}`);
+        onEvent({
+          type: tev.phase === 'completed' ? 'agent.tool.completed' : 'agent.tool.requested',
+          taskId: task.taskId,
+          sessionId: task.sessionId,
+          agentId: this.agentId,
+          timestamp: now(),
+          toolName: tev.name,
+          toolArgs: tev.args,
+        });
+      },
       onStreamEvent: (ev) => {
+        if (!ev.text) return;
         onEvent({
           type: 'agent.message.delta',
           taskId: task.taskId,
@@ -834,7 +881,27 @@ export class AntigravityAdapter implements AgentRuntime {
       },
     });
 
+    if (rawRes.conversationId) {
+      if (existingSession) {
+        existingSession.externalThreadId = rawRes.conversationId;
+        existingSession.updatedAt = now();
+      } else {
+        this.sessions.set(task.sessionId, {
+          sessionId: task.sessionId,
+          agentId: this.agentId,
+          workspaceDir: task.workspaceDir || this.workspaceDir,
+          model: rawRes.model,
+          createdAt: now(),
+          updatedAt: now(),
+          externalThreadId: rawRes.conversationId,
+        });
+      }
+    }
+
     for (const tc of rawRes.toolEvents) {
+      if (streamedToolKeys.has(`requested:${tc.name}`) || streamedToolKeys.has(`completed:${tc.name}`)) {
+        continue;
+      }
       onEvent({
         type: 'agent.tool.requested',
         taskId: task.taskId,

@@ -84,7 +84,7 @@ export class HookEngine {
   private readonly permissions?: PermissionEngine;
   private readonly hooks = new Map<
     string,
-    { config: NamedHookConfig; baseDir: string; sha256: string }
+    { config: NamedHookConfig; baseDir: string; sha256: string; sourceFile?: string }
   >();
   private requireExplicitTrust = true;
   private readonly trustedHookHashes = new Map<string, string>(); // hookName -> approved sha256
@@ -100,6 +100,18 @@ export class HookEngine {
     this.loadConfigs();
   }
 
+  private readHookConfigNoFollow(file: string): Record<string, NamedHookConfig> | undefined {
+    if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) return undefined;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 256 * 1024) return undefined;
+      return JSON.parse(fs.readFileSync(fd, 'utf8')) as Record<string, NamedHookConfig>;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   public loadConfigs(): void {
     this.hooks.clear();
     this.trustedHookHashes.clear();
@@ -109,23 +121,15 @@ export class HookEngine {
     ];
 
     for (const file of candidates) {
-      if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) continue;
       try {
-        const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-        let content: string;
-        try {
-          const stat = fs.fstatSync(fd);
-          if (!stat.isFile() || stat.size > 256 * 1024) continue;
-          content = fs.readFileSync(fd, 'utf8');
-        } finally {
-          fs.closeSync(fd);
-        }
-        const raw = JSON.parse(content) as Record<string, NamedHookConfig>;
+        const raw = this.readHookConfigNoFollow(file);
+        if (!raw) continue;
         for (const [name, cfg] of Object.entries(raw)) {
           this.hooks.set(name, {
             config: cfg,
             baseDir: path.dirname(file),
             sha256: computeHookDigest(cfg),
+            sourceFile: file,
           });
         }
       } catch {
@@ -253,6 +257,33 @@ export class HookEngine {
           error: `Skipped untrusted hook "${hookName}" (sha256=${entry.sha256.slice(0, 12)}). Trust it explicitly before execution.`,
         });
         continue;
+      }
+
+      // Re-verify disk-backed hooks at execution time with O_NOFOLLOW to defeat post-approval TOCTOU swaps.
+      if (entry.sourceFile) {
+        let verifiedOnDisk = false;
+        try {
+          const diskRaw = this.readHookConfigNoFollow(entry.sourceFile);
+          const diskCfg = diskRaw?.[hookName];
+          if (diskCfg) {
+            const diskDigest = computeHookDigest(diskCfg);
+            if (diskDigest === entry.sha256 && (!this.requireExplicitTrust || this.trustedHookHashes.get(hookName) === diskDigest)) {
+              verifiedOnDisk = true;
+            }
+          }
+        } catch {
+          verifiedOnDisk = false;
+        }
+        if (!verifiedOnDisk) {
+          this.trustedHookHashes.delete(hookName);
+          results.push({
+            hookName,
+            event,
+            decision: 'deny',
+            error: `Blocked hook "${hookName}": disk configuration modified or missing since digest verification (TOCTOU guard).`,
+          });
+          continue;
+        }
       }
 
       for (const evName of aliasEvents) {

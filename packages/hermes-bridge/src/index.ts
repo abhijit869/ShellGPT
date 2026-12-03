@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
+export * from './features.ts';
 
 export interface HermesDiscoveredItem {
   kind: 'config' | 'instructions' | 'skill' | 'mcp' | 'plugin';

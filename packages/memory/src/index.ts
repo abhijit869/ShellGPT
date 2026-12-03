@@ -85,14 +85,17 @@ export type CrossAgentContextEnvelope = NeutralContextTransferSummary;
 export type PersistedTaskState =
   | 'CREATED'
   | 'QUEUED'
+  | 'READY'
   | 'RUNNING'
   | 'VERIFYING'
   | 'COMPLETED'
   | 'WAITING_FOR_PERMISSION'
+  | 'WAITING_FOR_APPROVAL'
   | 'BLOCKED'
   | 'FAILED'
   | 'CANCELLED'
-  | 'RECOVERING';
+  | 'RECOVERING'
+  | 'RECONCILIATION_REQUIRED';
 
 export interface PersistedTaskRecord {
   taskId: string;
@@ -103,6 +106,14 @@ export interface PersistedTaskRecord {
   state: PersistedTaskState;
   pid: number;
   depth: number;
+  priority: number;
+  retryBudget: number;
+  costBudgetUsd?: number;
+  dependencies: string[];
+  expectedArtifacts: string[];
+  validationCommands: string[];
+  permissionsMode?: string;
+  cancellationRequested: boolean;
   filesModified: string[];
   artifacts: Array<Record<string, unknown>>;
   error?: string;
@@ -133,6 +144,63 @@ export interface PersistedTestResultRecord {
   createdAt: string;
 }
 
+export type ToolEffectStatus =
+  | 'started'
+  | 'completed'
+  | 'failed'
+  | 'PENDING'
+  | 'STARTED'
+  | 'EFFECT_VERIFIED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'UNKNOWN_EFFECT'
+  | 'RECONCILIATION_REQUIRED';
+
+export interface ToolEffectRecord {
+  executionId: string;
+  requestId: string;
+  sessionId: string;
+  taskId?: string;
+  toolName: string;
+  argsHash: string;
+  idempotencyKey?: string;
+  sideEffectClass: 'read' | 'write' | 'external';
+  status: ToolEffectStatus;
+  outputSummary: string;
+  reconciledNote?: string;
+  createdAt: string;
+}
+
+export interface PersistedRoutingOutcome {
+  id: string;
+  workspaceDir: string;
+  timestamp: string;
+  providerId: string;
+  model: string;
+  taskType: string;
+  strategy: string;
+  success: boolean;
+  verified: boolean;
+  verificationSource?: string;
+  latencyMs: number;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface PersistedRoutingStats {
+  providerId: string;
+  model: string;
+  taskType: string;
+  totalCount: number;
+  successCount: number;
+  verifiedCount: number;
+  failureCount: number;
+  verifiedRate: number;
+  avgLatencyMs: number;
+  lastTimestamp: string;
+}
+
 export interface ExternalStorageAdapter {
   name: string;
   saveSession(session: SessionRecord): Promise<void>;
@@ -149,6 +217,7 @@ export class MemoryManager {
   private readonly workspaceDir: string;
   private readonly getSecrets: () => string[];
   private externalAdapter?: ExternalStorageAdapter;
+  private ftsEnabled = false;
 
   constructor(
     workspaceDir: string = process.cwd(),
@@ -300,13 +369,44 @@ export class MemoryManager {
         state TEXT NOT NULL,
         pid INTEGER NOT NULL,
         depth INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 100,
+        retry_budget INTEGER NOT NULL DEFAULT 0,
+        cost_budget_usd REAL,
+        dependencies_json TEXT NOT NULL DEFAULT '[]',
+        expected_artifacts_json TEXT NOT NULL DEFAULT '[]',
+        validation_commands_json TEXT NOT NULL DEFAULT '[]',
+        permissions_mode TEXT,
+        cancellation_requested INTEGER NOT NULL DEFAULT 0,
         files_modified_json TEXT NOT NULL DEFAULT '[]',
         artifacts_json TEXT NOT NULL DEFAULT '[]',
         error_text TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+    `);
 
+    const existingCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name?: string }>
+      ).map((c) => String(c.name || '')),
+    );
+    const taskColumnMigrations: Array<[string, string]> = [
+      ['priority', 'INTEGER NOT NULL DEFAULT 100'],
+      ['retry_budget', 'INTEGER NOT NULL DEFAULT 0'],
+      ['cost_budget_usd', 'REAL'],
+      ['dependencies_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['expected_artifacts_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['validation_commands_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['permissions_mode', 'TEXT'],
+      ['cancellation_requested', 'INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [col, def] of taskColumnMigrations) {
+      if (!existingCols.has(col)) {
+        this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${def};`);
+      }
+    }
+
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS task_transitions (
         id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,
@@ -352,7 +452,51 @@ export class MemoryManager {
         started_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS routing_outcomes (
+        id TEXT PRIMARY KEY,
+        workspace_dir TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        task_type TEXT NOT NULL DEFAULT 'general',
+        strategy TEXT NOT NULL DEFAULT 'priority',
+        success INTEGER NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 0,
+        verification_source TEXT,
+        latency_ms REAL NOT NULL DEFAULT 0,
+        status_code INTEGER,
+        error_text TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_routing_outcomes_ws_cand
+        ON routing_outcomes(workspace_dir, provider_id, model);
     `);
+
+    for (const alterSql of [
+      `ALTER TABLE tool_effects ADD COLUMN idempotency_key TEXT`,
+      `ALTER TABLE tool_effects ADD COLUMN reconciled_note TEXT`,
+    ]) {
+      try {
+        this.db.exec(alterSql);
+      } catch {
+        // Column already exists
+      }
+    }
+
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          message_id UNINDEXED,
+          session_id UNINDEXED,
+          workspace_dir UNINDEXED,
+          content
+        );
+      `);
+      this.ftsEnabled = true;
+    } catch {
+      this.ftsEnabled = false;
+    }
   }
 
   public createSession(params: {
@@ -531,6 +675,13 @@ export class MemoryManager {
     for (const table of tables) {
       this.db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sessionId);
     }
+    if (this.ftsEnabled) {
+      try {
+        this.db.prepare(`DELETE FROM messages_fts WHERE session_id = ?`).run(sessionId);
+      } catch {
+        // Ignore FTS cleanup error
+      }
+    }
     this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(sessionId);
     return true;
   }
@@ -579,6 +730,18 @@ export class MemoryManager {
       .prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
       .run(now, params.sessionId);
 
+    if (this.ftsEnabled) {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO messages_fts (message_id, session_id, workspace_dir, content) VALUES (?, ?, ?, ?)`,
+          )
+          .run(msg.id, msg.sessionId, this.workspaceDir, msg.content);
+      } catch {
+        // Ignore FTS insert error
+      }
+    }
+
     return msg;
   }
 
@@ -611,6 +774,43 @@ export class MemoryManager {
   }
 
   public searchHistory(query: string): SessionMessage[] {
+    const mapRow = (row: Record<string, unknown>): SessionMessage => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      role: row.role as SessionMessage['role'],
+      content: String(row.content),
+      agent: row.agent ? String(row.agent) : undefined,
+      model: row.model ? String(row.model) : undefined,
+      tokenEstimate: Number(row.token_estimate || 0),
+      createdAt: String(row.created_at),
+    });
+
+    if (this.ftsEnabled) {
+      const tokens = query
+        .trim()
+        .split(/\s+/)
+        .map((t) => t.replace(/["*^():]/g, '').trim())
+        .filter(Boolean);
+      if (tokens.length > 0) {
+        const ftsExpr = tokens.map((t) => `"${t}"`).join(' AND ');
+        try {
+          const ftsRows = this.db
+            .prepare(
+              `SELECT m.* FROM messages_fts f
+               JOIN messages m ON m.id = f.message_id
+               WHERE f.workspace_dir = ? AND messages_fts MATCH ?
+               ORDER BY bm25(messages_fts), m.created_at DESC LIMIT 50`,
+            )
+            .all(this.workspaceDir, ftsExpr) as Array<Record<string, unknown>>;
+          if (ftsRows.length > 0) {
+            return ftsRows.map(mapRow);
+          }
+        } catch {
+          // Fall back to LIKE query
+        }
+      }
+    }
+
     const rows = this.db
       .prepare(
         `SELECT m.* FROM messages m
@@ -620,16 +820,7 @@ export class MemoryManager {
       )
       .all(this.workspaceDir, `%${query}%`) as Array<Record<string, unknown>>;
 
-    return rows.map((row) => ({
-      id: String(row.id),
-      sessionId: String(row.session_id),
-      role: row.role as SessionMessage['role'],
-      content: String(row.content),
-      agent: row.agent ? String(row.agent) : undefined,
-      model: row.model ? String(row.model) : undefined,
-      tokenEstimate: Number(row.token_estimate || 0),
-      createdAt: String(row.created_at),
-    }));
+    return rows.map(mapRow);
   }
 
   /**
@@ -671,6 +862,13 @@ export class MemoryManager {
 
     for (const msg of toCompact) {
       this.db.prepare(`DELETE FROM messages WHERE id = ?`).run(msg.id);
+      if (this.ftsEnabled) {
+        try {
+          this.db.prepare(`DELETE FROM messages_fts WHERE message_id = ?`).run(msg.id);
+        } catch {
+          // Ignore
+        }
+      }
     }
     this.db
       .prepare(`UPDATE sessions SET summary = ?, updated_at = ? WHERE id = ?`)
@@ -786,8 +984,55 @@ export class MemoryManager {
     };
   }
 
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure when transaction never opened
+      }
+      throw err;
+    }
+  }
+
+  private rowToTaskRecord(row: Record<string, unknown>): PersistedTaskRecord {
+    return {
+      taskId: String(row.task_id),
+      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
+      sessionId: String(row.session_id),
+      agentId: String(row.agent_id),
+      objective: String(row.objective),
+      state: row.state as PersistedTaskState,
+      pid: Number(row.pid),
+      depth: Number(row.depth || 0),
+      priority: Number(row.priority ?? 100),
+      retryBudget: Number(row.retry_budget ?? 0),
+      costBudgetUsd:
+        row.cost_budget_usd !== null && row.cost_budget_usd !== undefined
+          ? Number(row.cost_budget_usd)
+          : undefined,
+      dependencies: JSON.parse(String(row.dependencies_json || '[]')) as string[],
+      expectedArtifacts: JSON.parse(String(row.expected_artifacts_json || '[]')) as string[],
+      validationCommands: JSON.parse(String(row.validation_commands_json || '[]')) as string[],
+      permissionsMode: row.permissions_mode ? String(row.permissions_mode) : undefined,
+      cancellationRequested: Number(row.cancellation_requested || 0) === 1,
+      filesModified: JSON.parse(String(row.files_modified_json || '[]')) as string[],
+      artifacts: JSON.parse(String(row.artifacts_json || '[]')) as Array<
+        Record<string, unknown>
+      >,
+      error: row.error_text ? String(row.error_text) : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
   /**
-   * Durable Task State Machine persistence (Phase 3).
+   * Durable Task State Machine persistence (Phase 3 / V6 DAG).
    */
   public createTaskRecord(params: {
     taskId: string;
@@ -796,6 +1041,13 @@ export class MemoryManager {
     agentId: string;
     objective: string;
     depth?: number;
+    priority?: number;
+    retryBudget?: number;
+    costBudgetUsd?: number;
+    dependencies?: string[];
+    expectedArtifacts?: string[];
+    validationCommands?: string[];
+    permissionsMode?: string;
     initialState?: PersistedTaskState;
     pid?: number;
   }): PersistedTaskRecord {
@@ -811,53 +1063,107 @@ export class MemoryManager {
       state,
       pid,
       depth: params.depth ?? 0,
+      priority: params.priority ?? 100,
+      retryBudget: params.retryBudget ?? 0,
+      costBudgetUsd: params.costBudgetUsd,
+      dependencies: params.dependencies ?? [],
+      expectedArtifacts: params.expectedArtifacts ?? [],
+      validationCommands: params.validationCommands ?? [],
+      permissionsMode: params.permissionsMode,
+      cancellationRequested: false,
       filesModified: [],
       artifacts: [],
       createdAt: now,
       updatedAt: now,
     };
 
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO tasks (
-          task_id, parent_task_id, session_id, agent_id, objective,
-          state, pid, depth, files_modified_json, artifacts_json, error_text, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        rec.taskId,
-        rec.parentTaskId ?? null,
-        rec.sessionId,
-        rec.agentId,
-        rec.objective,
-        rec.state,
-        rec.pid,
-        rec.depth,
-        '[]',
-        '[]',
-        null,
-        rec.createdAt,
-        rec.updatedAt,
-      );
+    return this.withTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO tasks (
+            task_id, parent_task_id, session_id, agent_id, objective,
+            state, pid, depth, priority, retry_budget, cost_budget_usd,
+            dependencies_json, expected_artifacts_json, validation_commands_json,
+            permissions_mode, cancellation_requested,
+            files_modified_json, artifacts_json, error_text, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          rec.taskId,
+          rec.parentTaskId ?? null,
+          rec.sessionId,
+          rec.agentId,
+          rec.objective,
+          rec.state,
+          rec.pid,
+          rec.depth,
+          rec.priority,
+          rec.retryBudget,
+          rec.costBudgetUsd ?? null,
+          JSON.stringify(rec.dependencies),
+          JSON.stringify(rec.expectedArtifacts),
+          JSON.stringify(rec.validationCommands),
+          rec.permissionsMode ?? null,
+          0,
+          '[]',
+          '[]',
+          null,
+          rec.createdAt,
+          rec.updatedAt,
+        );
 
+      this.db
+        .prepare(
+          `INSERT INTO task_transitions (
+            id, task_id, session_id, from_state, to_state, reason, pid, timestamp
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          `tr_${crypto.randomUUID().slice(0, 12)}`,
+          rec.taskId,
+          rec.sessionId,
+          'NONE',
+          state,
+          'Task initialized',
+          pid,
+          now,
+        );
+
+      return rec;
+    });
+  }
+
+  public updateTaskControl(
+    taskId: string,
+    patch: {
+      priority?: number;
+      objective?: string;
+      cancellationRequested?: boolean;
+    },
+  ): PersistedTaskRecord | undefined {
+    const current = this.getTaskRecord(taskId);
+    if (!current) return undefined;
+    const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO task_transitions (
-          id, task_id, session_id, from_state, to_state, reason, pid, timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `UPDATE tasks
+         SET priority = ?, objective = ?, cancellation_requested = ?, updated_at = ?
+         WHERE task_id = ?`,
       )
       .run(
-        `tr_${crypto.randomUUID().slice(0, 12)}`,
-        rec.taskId,
-        rec.sessionId,
-        'NONE',
-        state,
-        'Task initialized',
-        pid,
+        patch.priority ?? current.priority,
+        patch.objective !== undefined ? this.redact(patch.objective) : current.objective,
+        patch.cancellationRequested !== undefined
+          ? patch.cancellationRequested
+            ? 1
+            : 0
+          : current.cancellationRequested
+            ? 1
+            : 0,
         now,
+        taskId,
       );
-
-    return rec;
+    return this.getTaskRecord(taskId);
   }
 
   public transitionTaskState(
@@ -870,50 +1176,52 @@ export class MemoryManager {
       error?: string;
     } = {},
   ): PersistedTaskRecord | undefined {
-    const current = this.getTaskRecord(taskId);
-    if (!current) return undefined;
-    const now = new Date().toISOString();
-    const mergedFiles = extra.filesModified
-      ? Array.from(new Set([...current.filesModified, ...extra.filesModified]))
-      : current.filesModified;
-    const mergedArtifacts = extra.artifacts
-      ? [...current.artifacts, ...extra.artifacts]
-      : current.artifacts;
-    const errorText = extra.error ? this.redact(extra.error) : current.error;
+    return this.withTransaction(() => {
+      const current = this.getTaskRecord(taskId);
+      if (!current) return undefined;
+      const now = new Date().toISOString();
+      const mergedFiles = extra.filesModified
+        ? Array.from(new Set([...current.filesModified, ...extra.filesModified]))
+        : current.filesModified;
+      const mergedArtifacts = extra.artifacts
+        ? [...current.artifacts, ...extra.artifacts]
+        : current.artifacts;
+      const errorText = extra.error ? this.redact(extra.error) : current.error;
 
-    this.db
-      .prepare(
-        `UPDATE tasks
-         SET state = ?, files_modified_json = ?, artifacts_json = ?, error_text = ?, updated_at = ?
-         WHERE task_id = ?`,
-      )
-      .run(
-        toState,
-        JSON.stringify(mergedFiles),
-        this.redact(JSON.stringify(mergedArtifacts)),
-        errorText ?? null,
-        now,
-        taskId,
-      );
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET state = ?, files_modified_json = ?, artifacts_json = ?, error_text = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          toState,
+          JSON.stringify(mergedFiles),
+          this.redact(JSON.stringify(mergedArtifacts)),
+          errorText ?? null,
+          now,
+          taskId,
+        );
 
-    this.db
-      .prepare(
-        `INSERT INTO task_transitions (
-          id, task_id, session_id, from_state, to_state, reason, pid, timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        `tr_${crypto.randomUUID().slice(0, 12)}`,
-        taskId,
-        current.sessionId,
-        current.state,
-        toState,
-        this.redact(reason || `Transitioned ${current.state} -> ${toState}`),
-        process.pid,
-        now,
-      );
+      this.db
+        .prepare(
+          `INSERT INTO task_transitions (
+            id, task_id, session_id, from_state, to_state, reason, pid, timestamp
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          `tr_${crypto.randomUUID().slice(0, 12)}`,
+          taskId,
+          current.sessionId,
+          current.state,
+          toState,
+          this.redact(reason || `Transitioned ${current.state} -> ${toState}`),
+          process.pid,
+          now,
+        );
 
-    return this.getTaskRecord(taskId);
+      return this.getTaskRecord(taskId);
+    });
   }
 
   public getTaskRecord(taskId: string): PersistedTaskRecord | undefined {
@@ -921,23 +1229,7 @@ export class MemoryManager {
       .prepare(`SELECT * FROM tasks WHERE task_id = ?`)
       .get(taskId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
-    return {
-      taskId: String(row.task_id),
-      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
-      sessionId: String(row.session_id),
-      agentId: String(row.agent_id),
-      objective: String(row.objective),
-      state: row.state as PersistedTaskState,
-      pid: Number(row.pid),
-      depth: Number(row.depth || 0),
-      filesModified: JSON.parse(String(row.files_modified_json || '[]')) as string[],
-      artifacts: JSON.parse(String(row.artifacts_json || '[]')) as Array<
-        Record<string, unknown>
-      >,
-      error: row.error_text ? String(row.error_text) : undefined,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
+    return this.rowToTaskRecord(row);
   }
 
   public getTaskTransitions(taskId: string): TaskStateTransitionRecord[] {
@@ -962,36 +1254,22 @@ export class MemoryManager {
     const rows = this.db
       .prepare(`SELECT * FROM tasks WHERE session_id = ? ORDER BY created_at ASC`)
       .all(sessionId) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      taskId: String(row.task_id),
-      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
-      sessionId: String(row.session_id),
-      agentId: String(row.agent_id),
-      objective: String(row.objective),
-      state: row.state as PersistedTaskState,
-      pid: Number(row.pid),
-      depth: Number(row.depth || 0),
-      filesModified: JSON.parse(String(row.files_modified_json || '[]')) as string[],
-      artifacts: JSON.parse(String(row.artifacts_json || '[]')) as Array<
-        Record<string, unknown>
-      >,
-      error: row.error_text ? String(row.error_text) : undefined,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    }));
+    return rows.map((row) => this.rowToTaskRecord(row));
   }
 
   /**
-   * Recovers orphaned tasks left in active states by an unexpected CLI exit (Phase 3).
+   * Recovers orphaned tasks left in active states by an unexpected CLI exit (Phase 3 / V6).
    * Never claims that terminated external processes are still running.
    */
   public recoverOrphanedTasks(currentPid: number = process.pid): PersistedTaskRecord[] {
     const activeStates = [
       'CREATED',
       'QUEUED',
+      'READY',
       'RUNNING',
       'VERIFYING',
       'WAITING_FOR_PERMISSION',
+      'WAITING_FOR_APPROVAL',
     ];
     const placeholders = activeStates.map(() => '?').join(', ');
     const rows = this.db
@@ -1245,8 +1523,10 @@ export class MemoryManager {
     toolName: string;
     args: unknown;
     sideEffectClass: 'read' | 'write' | 'external';
-    status: 'started' | 'completed' | 'failed';
+    status: ToolEffectStatus;
+    idempotencyKey?: string;
     outputSummary?: string;
+    reconciledNote?: string;
   }): void {
     const argsHash = crypto
       .createHash('sha256')
@@ -1257,8 +1537,8 @@ export class MemoryManager {
       .prepare(
         `INSERT OR REPLACE INTO tool_effects (
           execution_id, request_id, session_id, task_id, tool_name, args_hash,
-          side_effect_class, status, output_summary, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          side_effect_class, status, output_summary, created_at, idempotency_key, reconciled_note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.executionId,
@@ -1271,27 +1551,253 @@ export class MemoryManager {
         params.status,
         this.redact((params.outputSummary ?? '').slice(0, 2000)),
         new Date().toISOString(),
+        params.idempotencyKey ?? null,
+        params.reconciledNote ? this.redact(params.reconciledNote) : null,
       );
   }
 
-  public getToolEffectsForRequest(requestId: string): Array<{
-    executionId: string;
-    toolName: string;
-    argsHash: string;
-    sideEffectClass: 'read' | 'write' | 'external';
-    status: 'started' | 'completed' | 'failed';
-    outputSummary: string;
-  }> {
+  public getToolEffectsForRequest(requestId: string): ToolEffectRecord[] {
     const rows = this.db
       .prepare(`SELECT * FROM tool_effects WHERE request_id = ? ORDER BY created_at ASC`)
       .all(requestId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       executionId: String(r.execution_id),
+      requestId: String(r.request_id),
+      sessionId: String(r.session_id),
+      taskId: r.task_id ? String(r.task_id) : undefined,
       toolName: String(r.tool_name),
       argsHash: String(r.args_hash),
+      idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : undefined,
       sideEffectClass: String(r.side_effect_class) as 'read' | 'write' | 'external',
-      status: String(r.status) as 'started' | 'completed' | 'failed',
+      status: String(r.status) as ToolEffectStatus,
       outputSummary: String(r.output_summary),
+      reconciledNote: r.reconciled_note ? String(r.reconciled_note) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public getToolEffectByIdempotencyKey(idempotencyKey: string): ToolEffectRecord | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM tool_effects WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(idempotencyKey) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      executionId: String(row.execution_id),
+      requestId: String(row.request_id),
+      sessionId: String(row.session_id),
+      taskId: row.task_id ? String(row.task_id) : undefined,
+      toolName: String(row.tool_name),
+      argsHash: String(row.args_hash),
+      idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : undefined,
+      sideEffectClass: String(row.side_effect_class) as 'read' | 'write' | 'external',
+      status: String(row.status) as ToolEffectStatus,
+      outputSummary: String(row.output_summary),
+      reconciledNote: row.reconciled_note ? String(row.reconciled_note) : undefined,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  public getUncertainToolEffects(sessionId?: string): ToolEffectRecord[] {
+    const states = ['started', 'STARTED', 'PENDING', 'UNKNOWN_EFFECT', 'RECONCILIATION_REQUIRED'];
+    const ph = states.map(() => '?').join(', ');
+    const sql = sessionId
+      ? `SELECT * FROM tool_effects WHERE session_id = ? AND status IN (${ph}) ORDER BY created_at ASC`
+      : `SELECT * FROM tool_effects WHERE status IN (${ph}) ORDER BY created_at ASC`;
+    const rows = (
+      sessionId ? this.db.prepare(sql).all(sessionId, ...states) : this.db.prepare(sql).all(...states)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      executionId: String(r.execution_id),
+      requestId: String(r.request_id),
+      sessionId: String(r.session_id),
+      taskId: r.task_id ? String(r.task_id) : undefined,
+      toolName: String(r.tool_name),
+      argsHash: String(r.args_hash),
+      idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : undefined,
+      sideEffectClass: String(r.side_effect_class) as 'read' | 'write' | 'external',
+      status: String(r.status) as ToolEffectStatus,
+      outputSummary: String(r.output_summary),
+      reconciledNote: r.reconciled_note ? String(r.reconciled_note) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public reconcileToolEffect(
+    executionId: string,
+    newStatus: ToolEffectStatus,
+    reconciledNote: string,
+  ): boolean {
+    const res = this.db
+      .prepare(`UPDATE tool_effects SET status = ?, reconciled_note = ? WHERE execution_id = ?`)
+      .run(newStatus, this.redact(reconciledNote), executionId);
+    return Number(res.changes) > 0;
+  }
+
+  public getRecentToolEvents(
+    sessionId: string,
+    limit = 20,
+  ): Array<{ toolName: string; status: string; durationMs: number; resultSummary: string; createdAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tool_events WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      toolName: String(r.tool_name),
+      status: String(r.status),
+      durationMs: Number(r.duration_ms || 0),
+      resultSummary: String(r.result_json || '').slice(0, 400),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public getRecentErrors(
+    sessionId: string,
+    limit = 10,
+  ): Array<{ component: string; errorType: string; message: string; resolved: boolean; createdAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM error_history WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      component: String(r.component),
+      errorType: String(r.error_type),
+      message: String(r.message),
+      resolved: Number(r.resolved) === 1,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public getLatestTaskPlan(sessionId: string): TaskPlanRecord | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM task_plans WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      title: String(row.title),
+      steps: JSON.parse(String(row.steps_json || '[]')) as TaskPlanStep[],
+      status: String(row.status) as TaskPlanRecord['status'],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public recordProviderUsage(params: {
+    sessionId: string;
+    provider: string;
+    model: string;
+    inputTokens: number | 'unavailable';
+    outputTokens: number | 'unavailable';
+    costUsd: number | 'unavailable';
+    measurementType: 'measured' | 'estimated' | 'unavailable';
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO provider_usage (id, session_id, provider, model, input_tokens, output_tokens, cost_usd, measurement_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `pusg_${crypto.randomUUID().slice(0, 12)}`,
+        params.sessionId,
+        params.provider,
+        params.model,
+        String(params.inputTokens),
+        String(params.outputTokens),
+        String(params.costUsd),
+        params.measurementType,
+        new Date().toISOString(),
+      );
+  }
+
+  public listProviderUsage(sessionId?: string): Array<{
+    id: string;
+    sessionId: string;
+    provider: string;
+    model: string;
+    inputTokens: string;
+    outputTokens: string;
+    costUsd: string;
+    measurementType: string;
+    createdAt: string;
+  }> {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare(`SELECT * FROM provider_usage WHERE session_id = ? ORDER BY created_at DESC LIMIT 100`)
+            .all(sessionId)
+        : this.db
+            .prepare(`SELECT * FROM provider_usage ORDER BY created_at DESC LIMIT 100`)
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      provider: String(r.provider),
+      model: String(r.model),
+      inputTokens: String(r.input_tokens),
+      outputTokens: String(r.output_tokens),
+      costUsd: String(r.cost_usd),
+      measurementType: String(r.measurement_type),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public recordPermissionDecision(params: {
+    sessionId: string;
+    actor: string;
+    category: string;
+    target: string;
+    decision: string;
+    reason: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO permission_decisions (id, session_id, actor, category, target, decision, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `pdec_${crypto.randomUUID().slice(0, 12)}`,
+        params.sessionId,
+        params.actor,
+        params.category,
+        this.redact(params.target),
+        params.decision,
+        this.redact(params.reason),
+        new Date().toISOString(),
+      );
+  }
+
+  public listPermissionDecisions(sessionId?: string): Array<{
+    id: string;
+    sessionId: string;
+    actor: string;
+    category: string;
+    target: string;
+    decision: string;
+    reason: string;
+    createdAt: string;
+  }> {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare(`SELECT * FROM permission_decisions WHERE session_id = ? ORDER BY created_at DESC LIMIT 100`)
+            .all(sessionId)
+        : this.db
+            .prepare(`SELECT * FROM permission_decisions ORDER BY created_at DESC LIMIT 100`)
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      actor: String(r.actor),
+      category: String(r.category),
+      target: String(r.target),
+      decision: String(r.decision),
+      reason: String(r.reason),
+      createdAt: String(r.created_at),
     }));
   }
 
@@ -1560,5 +2066,144 @@ export class MemoryManager {
       lines.push(``);
     }
     return lines.join('\n');
+  }
+
+  public recordRoutingOutcome(params: {
+    providerId: string;
+    model: string;
+    taskType?: string;
+    strategy?: string;
+    success: boolean;
+    verified?: boolean;
+    verificationSource?: string;
+    latencyMs: number;
+    statusCode?: number;
+    error?: string;
+    timestamp?: string;
+  }): PersistedRoutingOutcome {
+    const id = `rout_${crypto.randomUUID().slice(0, 12)}`;
+    const timestamp = params.timestamp || new Date().toISOString();
+    const record: PersistedRoutingOutcome = {
+      id,
+      workspaceDir: this.workspaceDir,
+      timestamp,
+      providerId: params.providerId,
+      model: params.model,
+      taskType: params.taskType || 'general',
+      strategy: params.strategy || 'priority',
+      success: Boolean(params.success),
+      verified: Boolean(params.success && params.verified),
+      verificationSource: params.verificationSource,
+      latencyMs: Number.isFinite(params.latencyMs) ? Math.max(0, params.latencyMs) : 0,
+      statusCode: params.statusCode,
+      error: params.error ? this.redact(params.error).slice(0, 500) : undefined,
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO routing_outcomes (
+          id, workspace_dir, timestamp, provider_id, model, task_type, strategy,
+          success, verified, verification_source, latency_ms, status_code, error_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.workspaceDir,
+        record.timestamp,
+        record.providerId,
+        record.model,
+        record.taskType,
+        record.strategy,
+        record.success ? 1 : 0,
+        record.verified ? 1 : 0,
+        record.verificationSource ?? null,
+        record.latencyMs,
+        record.statusCode ?? null,
+        record.error ?? null,
+      );
+
+    return record;
+  }
+
+  public getRoutingOutcomes(limit = 50, workspaceOnly = true): PersistedRoutingOutcome[] {
+    const sql = workspaceOnly
+      ? `SELECT * FROM routing_outcomes WHERE workspace_dir = ? ORDER BY timestamp DESC LIMIT ?`
+      : `SELECT * FROM routing_outcomes ORDER BY timestamp DESC LIMIT ?`;
+    const rows = (
+      workspaceOnly
+        ? this.db.prepare(sql).all(this.workspaceDir, limit)
+        : this.db.prepare(sql).all(limit)
+    ) as Array<Record<string, unknown>>;
+
+    return rows
+      .map((r) => ({
+        id: String(r.id),
+        workspaceDir: String(r.workspace_dir),
+        timestamp: String(r.timestamp),
+        providerId: String(r.provider_id),
+        model: String(r.model),
+        taskType: String(r.task_type || 'general'),
+        strategy: String(r.strategy || 'priority'),
+        success: Number(r.success) === 1,
+        verified: Number(r.verified) === 1,
+        verificationSource: r.verification_source ? String(r.verification_source) : undefined,
+        latencyMs: Number(r.latency_ms || 0),
+        statusCode: r.status_code !== null && r.status_code !== undefined ? Number(r.status_code) : undefined,
+        error: r.error_text ? String(r.error_text) : undefined,
+      }))
+      .reverse();
+  }
+
+  public getRoutingStats(workspaceOnly = true): PersistedRoutingStats[] {
+    const sql = workspaceOnly
+      ? `SELECT provider_id, model, task_type,
+                COUNT(*) AS total_count,
+                SUM(success) AS success_count,
+                SUM(verified) AS verified_count,
+                AVG(latency_ms) AS avg_latency_ms,
+                MAX(timestamp) AS last_timestamp
+         FROM routing_outcomes
+         WHERE workspace_dir = ?
+         GROUP BY provider_id, model, task_type
+         ORDER BY verified_count DESC, success_count DESC, provider_id ASC`
+      : `SELECT provider_id, model, task_type,
+                COUNT(*) AS total_count,
+                SUM(success) AS success_count,
+                SUM(verified) AS verified_count,
+                AVG(latency_ms) AS avg_latency_ms,
+                MAX(timestamp) AS last_timestamp
+         FROM routing_outcomes
+         GROUP BY provider_id, model, task_type
+         ORDER BY verified_count DESC, success_count DESC, provider_id ASC`;
+    const rows = (
+      workspaceOnly
+        ? this.db.prepare(sql).all(this.workspaceDir)
+        : this.db.prepare(sql).all()
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => {
+      const total = Number(r.total_count || 0);
+      const success = Number(r.success_count || 0);
+      const verified = Number(r.verified_count || 0);
+      return {
+        providerId: String(r.provider_id),
+        model: String(r.model),
+        taskType: String(r.task_type || 'general'),
+        totalCount: total,
+        successCount: success,
+        verifiedCount: verified,
+        failureCount: Math.max(0, total - success),
+        verifiedRate: total > 0 ? Number((verified / total).toFixed(4)) : 0,
+        avgLatencyMs: Math.round(Number(r.avg_latency_ms || 0)),
+        lastTimestamp: String(r.last_timestamp || ''),
+      };
+    });
+  }
+
+  public clearRoutingLearning(workspaceOnly = true): number {
+    const res = workspaceOnly
+      ? this.db.prepare(`DELETE FROM routing_outcomes WHERE workspace_dir = ?`).run(this.workspaceDir)
+      : this.db.prepare(`DELETE FROM routing_outcomes`).run();
+    return Number(res.changes || 0);
   }
 }

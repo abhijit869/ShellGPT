@@ -36,6 +36,7 @@ export interface PluginManifest {
   author?: string | { name: string; url?: string };
   homepage?: string;
   repository?: string | { type: string; url: string };
+  dependencies?: Record<string, string>;
   disabled?: boolean;
   directory: string;
   enabled: boolean;
@@ -56,10 +57,11 @@ const PluginManifestJsonSchema = z.object({
   author: z.union([z.string(), z.object({ name: z.string(), url: z.string().optional() })]).optional(),
   homepage: z.string().optional(),
   repository: z.union([z.string(), z.object({ type: z.string(), url: z.string() })]).optional(),
+  dependencies: z.record(z.string(), z.string()).optional(),
   disabled: z.boolean().optional(),
 });
 
-function readNoFollowSync(filePath: string, maxBytes = 256 * 1024): string {
+function readNoFollowBytesSync(filePath: string, maxBytes = 2 * 1024 * 1024): Buffer {
   if (fs.lstatSync(filePath).isSymbolicLink()) {
     throw new Error(`Refusing symlinked plugin file: ${filePath}`);
   }
@@ -69,10 +71,14 @@ function readNoFollowSync(filePath: string, maxBytes = 256 * 1024): string {
     if (!stat.isFile() || stat.size > maxBytes) {
       throw new Error(`Invalid or oversized plugin file: ${filePath}`);
     }
-    return fs.readFileSync(fd, 'utf8');
+    return fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readNoFollowSync(filePath: string, maxBytes = 256 * 1024): string {
+  return readNoFollowBytesSync(filePath, maxBytes).toString('utf8');
 }
 
 export class PluginManager {
@@ -120,7 +126,7 @@ export class PluginManager {
           walk(full, depth + 1);
         } else if (entry.isFile()) {
           try {
-            const buf = fs.readFileSync(full);
+            const buf = readNoFollowBytesSync(full);
             hash.update(rel);
             hash.update(buf);
             if (/\.(sh|bash|zsh|py|js|mjs|cjs|ts|ps1)$/i.test(entry.name)) {
@@ -142,7 +148,12 @@ export class PluginManager {
         };
         for (const [srvName, srv] of Object.entries(parsed.mcpServers || {})) {
           requestedMcpServers.push(srvName);
-          if (typeof srv.url === 'string') networkUrls.push(srv.url);
+          if (typeof srv.url === 'string') {
+            networkUrls.push(srv.url);
+            if (!/^https?:\/\//i.test(srv.url)) {
+              findings.push(`Invalid unsafe MCP server URL protocol in "${srvName}": ${srv.url}`);
+            }
+          }
           if (srv.env && typeof srv.env === 'object') {
             for (const k of Object.keys(srv.env as Record<string, unknown>)) envRefs.add(k);
           }
@@ -262,6 +273,7 @@ export class PluginManager {
             author: raw.author,
             homepage: raw.homepage,
             repository: raw.repository,
+            dependencies: raw.dependencies,
             disabled: Boolean(raw.disabled),
             directory: pluginDir,
             enabled,
@@ -293,12 +305,42 @@ export class PluginManager {
     return plugin;
   }
 
+  private refreshLiveInspection(plugin: PluginManifest): { ok: boolean; sha256?: string; findings: string[] } {
+    if (!fs.existsSync(plugin.directory) || fs.lstatSync(plugin.directory).isSymbolicLink()) {
+      return { ok: false, findings: [`Plugin directory missing or symlinked: ${plugin.directory}`] };
+    }
+    const manifestFile = path.join(plugin.directory, 'plugin.json');
+    try {
+      const raw = PluginManifestJsonSchema.parse(JSON.parse(readNoFollowSync(manifestFile)));
+      const live = this.inspectPluginDirectory(plugin.directory, raw as Record<string, unknown>);
+      plugin.inspection = live;
+      plugin.dependencies = raw.dependencies;
+      return { ok: true, sha256: live.sha256, findings: live.findings };
+    } catch {
+      return { ok: false, findings: [`Invalid or unreadable plugin.json in ${plugin.id}`] };
+    }
+  }
+
   public validatePlugin(id: string): { valid: boolean; plugin?: PluginManifest; issues: string[] } {
     const plugin = this.plugins.get(id);
     if (!plugin) return { valid: false, issues: [`Plugin "${id}" not found.`] };
-    const issues = plugin.inspection.findings.filter(
-      (f) => f.includes('Invalid') || f.includes('Symlink') || f.includes('Unreadable'),
-    );
+    const refreshed = this.refreshLiveInspection(plugin);
+    const issues = refreshed.ok
+      ? refreshed.findings.filter(
+          (f) => f.includes('Invalid') || f.includes('Symlink') || f.includes('Unreadable'),
+        )
+      : refreshed.findings;
+
+    // Validate declared plugin dependencies if present in plugin.json
+    if (plugin.dependencies) {
+      for (const depId of Object.keys(plugin.dependencies)) {
+        const depPlugin = this.plugins.get(depId);
+        if (!depPlugin) {
+          issues.push(`Missing declared plugin dependency "${depId}".`);
+        }
+      }
+    }
+
     if (issues.length === 0 && plugin.state !== 'ENABLED') {
       plugin.state = 'VALIDATED';
     }
@@ -356,7 +398,17 @@ export class PluginManager {
   }): void {
     for (const plugin of this.plugins.values()) {
       if (!plugin.enabled || plugin.state !== 'ENABLED') continue;
-      if (plugin.approvedSha256 && plugin.approvedSha256 !== plugin.inspection.sha256) {
+      // Re-verify live on-disk digest with O_NOFOLLOW before ingesting to prevent TOCTOU tampering.
+      const live = this.refreshLiveInspection(plugin);
+      const hasFatalFindings = live.findings.some(
+        (f) => f.includes('Invalid') || f.includes('Symlink') || f.includes('Unreadable'),
+      );
+      if (
+        !live.ok ||
+        hasFatalFindings ||
+        !plugin.approvedSha256 ||
+        live.sha256 !== plugin.approvedSha256
+      ) {
         plugin.enabled = false;
         plugin.state = 'DISCOVERED';
         continue;

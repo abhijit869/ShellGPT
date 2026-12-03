@@ -11,7 +11,7 @@
     "unitTest": "tests/unit/dashboard_status.test.ts",
     "integrationTest": null,
     "securityTest": "tests/e2e/v4_acceptance.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Dashboard frame, NO_COLOR accessible theme, slash commands, multiline input, @file references, and SIGINT cancellation wired; interactive real-TTY prompt verified structurally via slash-handler & acceptance suite."
     ]
@@ -28,7 +28,7 @@
     "unitTest": null,
     "integrationTest": "tests/integration/v4_subsystems.test.ts",
     "securityTest": null,
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Verified against local OpenAI-compatible HTTP/SSE, Gemini, and Anthropic fixtures; live internet API calls depend on user credentials."
     ]
@@ -45,7 +45,7 @@
     "unitTest": null,
     "integrationTest": "tests/integration/v4_subsystems.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Multi-key priority failover, spend accounting, revocation, and budget enforcement verified in ProviderGateway and ModelRouter."
     ]
@@ -62,7 +62,7 @@
     "unitTest": "tests/unit/saoe_and_contracts.test.ts",
     "integrationTest": "tests/e2e/cli_scenarios.test.ts",
     "securityTest": null,
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Provider-neutral context transfer envelope verified across Antigravity/Codex/Local switches."
     ]
@@ -113,9 +113,9 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": "tests/e2e/cli_scenarios.test.ts",
     "securityTest": null,
-    "currentStatus": "PARTIAL",
+    "currentStatus": "FIXTURE_VERIFIED",
     "knownLimitations": [
-      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end; live cloud Antigravity -> Codex execution requires host auth."
+      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end (status=FIXTURE_VERIFIED); live cloud Antigravity -> Codex execution requires host auth (BLOCKED in sandbox)."
     ]
   },
   {
@@ -130,9 +130,9 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": "tests/e2e/cli_scenarios.test.ts",
     "securityTest": null,
-    "currentStatus": "PARTIAL",
+    "currentStatus": "FIXTURE_VERIFIED",
     "knownLimitations": [
-      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end; live cloud Codex -> Antigravity execution requires host auth."
+      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end (status=FIXTURE_VERIFIED); live cloud Codex -> Antigravity execution requires host auth (BLOCKED in sandbox)."
     ]
   },
   {
@@ -147,7 +147,7 @@
     "unitTest": null,
     "integrationTest": "tests/integration/v4_subsystems.test.ts",
     "securityTest": null,
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Multi-turn Mode A tool-calling loop (8 rounds), NATIVE_TOOL_SCHEMAS validation, and delegate_to_agent MCP server verified via local HTTP/MCP fixtures."
     ]
@@ -164,7 +164,7 @@
     "unitTest": "tests/unit/router_v3.test.ts",
     "integrationTest": "tests/e2e/cli_scenarios.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "SQLite tool_effects ledger halts duplicate retries on non-idempotent effects and propagates completed effects across recovery."
     ]
@@ -181,7 +181,7 @@
     "unitTest": "tests/unit/claude_compat.test.ts",
     "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
     "securityTest": null,
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Verified settings, rules, skills, commands, agents, quarantined MCP import, compat diff, and non-overwriting dry-run."
     ]
@@ -198,7 +198,7 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "13 bundled skills + external skill loading with name traversal guard, O_NOFOLLOW, and untrusted sanitization verified."
     ]
@@ -215,7 +215,7 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": null,
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "SHA-256 content-hash trust pinning, read-only blocking, PreToolUse/PostToolUse, and sandboxed process execution verified."
     ]
@@ -232,7 +232,7 @@
     "unitTest": null,
     "integrationTest": "tests/integration/v4_subsystems.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Both client (ask-mode gating, trust approval, timeouts, sanitization) and ShellGPTMcpServer (delegate_to_agent, tools/resources/prompts) verified."
     ]
@@ -266,7 +266,7 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": null,
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "DAG cycle rejection, normalized conflict detection, and integrateWorktreeChanges git diff patch integration verified."
     ]
@@ -283,7 +283,7 @@
     "unitTest": "tests/unit/orchestration.test.ts",
     "integrationTest": "tests/unit/saoe_and_contracts.test.ts",
     "securityTest": null,
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Bounded self-healing loop and strict verification pipeline (verified iff anyExecuted && !anyFailed) pass."
     ]
@@ -300,7 +300,7 @@
     "unitTest": "tests/unit/foundation.test.ts",
     "integrationTest": "tests/unit/saoe_and_contracts.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "SQLite session persistence, workspace isolation, compaction, checkpoint restore, and orphaned task recovery verified."
     ]
@@ -317,7 +317,7 @@
     "unitTest": null,
     "integrationTest": null,
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Full quarantine state machine, SHA-256 tamper rejection, license/url/script inspection, and non-persistent MCP activation verified."
     ]
@@ -334,7 +334,7 @@
     "unitTest": "tests/unit/foundation.test.ts",
     "integrationTest": null,
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "O_NOFOLLOW descriptor I/O, symlink rejection, protected paths, positive child env allowlists, and network proxy/policy enforcement verified."
     ]
@@ -351,7 +351,7 @@
     "unitTest": null,
     "integrationTest": "tests/e2e/cli_scenarios.test.ts",
     "securityTest": "tests/security/redteam_suite.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "PGID process-tree kill, abort propagation without fallback/circuit-breaker trip, and cross-process active_runs tracking verified."
     ]
@@ -368,7 +368,7 @@
     "unitTest": "tests/unit/saoe_and_contracts.test.ts",
     "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
     "securityTest": "tests/e2e/v4_acceptance.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Advertised CLI subcommands & TUI slash commands tested with non-escalating permissions and redacted config display."
     ]
@@ -385,7 +385,7 @@
     "unitTest": null,
     "integrationTest": "tests/integration/v4_subsystems.test.ts",
     "securityTest": "tests/compatibility/claude_compat_v4.test.ts",
-    "currentStatus": "VERIFIED",
+    "currentStatus": "UNIT_VERIFIED",
     "knownLimitations": [
       "Managed ACP stdio boundary and Hermes compatibility importer verified against mock ACP/home fixtures; live hermes CLI absent in container."
     ]
@@ -405,6 +405,89 @@
     "currentStatus": "LICENSE_RESTRICTED",
     "knownLimitations": [
       "Use documented compatibility interfaces only."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "ShellGPT-V5",
+    "upstreamVersion": "1.0.0",
+    "featureIdentifier": "runtime-capability-registry-and-setup",
+    "documentedBehavior": "13-dimension runtime readiness checks and host-aware dry-run setup planning",
+    "shellgptEquivalent": "packages/agents/src/runtime-registry.ts",
+    "supportedConfiguration": "shellgpt runtime|setup",
+    "implementationFile": "packages/agents/src/setup-manager.ts",
+    "unitTest": "tests/unit/v5_runtime_and_setup.test.ts",
+    "integrationTest": null,
+    "securityTest": "tests/security/redteam_v5.test.ts",
+    "currentStatus": "UNIT_VERIFIED",
+    "knownLimitations": [
+      "Live host external runtime verification remains BLOCKED in offline container until run with host credentials."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "codex",
+    "upstreamVersion": "ec746e0366ab26dae37f3a24d46fc081238e4c05",
+    "featureIdentifier": "codex-app-server-jsonrpc",
+    "documentedBehavior": "Codex app-server JSON-RPC 2.0 protocol with thread continuation and approvals",
+    "shellgptEquivalent": "packages/adapters-codex/src/app-server.ts",
+    "supportedConfiguration": "transport: auto | app-server | exec",
+    "implementationFile": "packages/adapters-codex/src/index.ts",
+    "unitTest": "tests/unit/v5_adapters_protocol.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "FIXTURE_VERIFIED",
+    "knownLimitations": [
+      "Verified against full local app-server JSON-RPC fixture; live codex binary symlink is unmounted in container."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "ShellGPT-V5",
+    "upstreamVersion": "1.0.0",
+    "featureIdentifier": "multi-provider-sse-and-protocol-plugins",
+    "documentedBehavior": "Native Anthropic SSE, Gemini SSE, OpenAI Responses SSE, ProtocolPluginHandler, and stdio MCP persistence",
+    "shellgptEquivalent": "packages/providers/src/multi-stream.ts",
+    "supportedConfiguration": "ProviderGateway.registerProtocolHandler / shellgpt mcp server",
+    "implementationFile": "packages/providers/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v5_providers_and_delegation.test.ts",
+    "securityTest": null,
+    "currentStatus": "FIXTURE_VERIFIED",
+    "knownLimitations": [
+      "Verified against local HTTP/SSE mock endpoints and real stdio MCP client-server subprocess."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "claude-code",
+    "upstreamVersion": "c154b0f86e6c25a5881b5ead2ad883bc33051f6d",
+    "featureIdentifier": "claude-v5-compat-and-tui-streaming",
+    "documentedBehavior": ".worktreeinclude safe copy, path-scoped rules, output styles, custom agents, marketplace, /remember",
+    "shellgptEquivalent": "packages/claude-compat/src/extensions.ts",
+    "supportedConfiguration": "compatibility.mode: claude-compatible | hybrid",
+    "implementationFile": "apps/cli/src/tui.ts",
+    "unitTest": "tests/unit/v5_observability_benchmark.test.ts",
+    "integrationTest": "tests/compatibility/v5_parity_and_tui.test.ts",
+    "securityTest": "tests/security/redteam_v5.test.ts",
+    "currentStatus": "UNIT_VERIFIED",
+    "knownLimitations": []
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "ShellGPT-V6",
+    "upstreamVersion": "1.0.0",
+    "featureIdentifier": "v6-autonomous-teams-adaptive-router-repo-index-and-palette",
+    "documentedBehavior": "6 team modes, durable priority DAG, adaptive/max-quality SQLite outcome router, incremental RepoIndex, 14-category CommandPalette, learned skill lifecycle, and standalone tarball install",
+    "shellgptEquivalent": "packages/core/src/index.ts",
+    "supportedConfiguration": "shellgpt team|route|index|palette|verify live|runtime repair",
+    "implementationFile": "apps/cli/src/palette.ts",
+    "unitTest": "tests/unit/v6_router_and_index.test.ts",
+    "integrationTest": "tests/e2e/v6_clean_install.test.ts",
+    "securityTest": "tests/security/redteam_v6.test.ts",
+    "currentStatus": "UNIT_VERIFIED",
+    "knownLimitations": [
+      "External cloud/CLI runtimes remain BLOCKED until authenticated on a host terminal via shellgpt verify live --yes."
     ]
   }
 ]

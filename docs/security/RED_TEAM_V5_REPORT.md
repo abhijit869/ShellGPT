@@ -1,0 +1,23 @@
+# ShellGPT V5 Red Team Round 2 Security Audit Report
+
+**Audit Date**: 2026-12-03  
+**Scope**: ShellGPT V5 subsystems (`plugins`, `hooks`, `skills`, `agents/runtime-registry`, `agents/setup-manager`, `agents/team-engine`, `core/context-engine`, `claude-compat/extensions`, `tools` `.worktreeinclude` isolation, `telemetry` diagnostics export & OTLP, `adapters-*` stdio/app-server protocols, `providers` streaming & Mode D privacy boundaries).  
+**Baseline Preserved**: All V4 remediations (`SG-01` through `SG-16` in [RED_TEAM_REPORT.md](./RED_TEAM_REPORT.md)) verified intact.
+
+## Summary of V5 Round 2 Findings
+
+Four genuine implementation vulnerabilities/hardening gaps (`SG-17` through `SG-20`) were identified directly in source code, fixed, and covered with regression tests in [redteam_v5.test.ts](../../tests/security/redteam_v5.test.ts):
+
+| ID | Severity | Component | Defect Summary | Remediation & Verification |
+| --- | --- | --- | --- | --- |
+| `SG-17` | High | `packages/plugins/src/index.ts` (`PluginManager`) | `ingestActivePlugins()` compared two stale in-memory hashes (`approvedSha256 !== inspection.sha256`) captured during discovery instead of recomputing live disk digests; `approveAndEnablePlugin()` did not refresh disk hashes first; `mcp_config.json` accepted non-HTTP(S) URLs and `walk()` read files without `O_NOFOLLOW`. | Added `readNoFollowBytesSync` (`O_NOFOLLOW` + regular-file bounds), rejected non-HTTP(S) `mcp_config.json` URLs, forced `refreshLiveInspection()` during `validatePlugin()` / `approveAndEnablePlugin()`, and re-computed live disk SHA-256 inside `ingestActivePlugins()` (quarantining drifted/tampered plugins before MCP/hook/skill ingestion). Verified in `SG-17` regression test. |
+| `SG-18` | Medium-High | `packages/hooks/src/index.ts` (`HookEngine`) | Disk-backed hooks in `.shellgpt/hooks.json` / `.agents/hooks.json` were hashed at `loadConfigs()` time; `emit()` verified only the in-memory digest string without re-reading disk configuration (`O_NOFOLLOW`) prior to execution (load-to-use TOCTOU). | Recorded `sourceFile` for disk-loaded hooks and added pre-execution `readHookConfigNoFollow()` digest re-verification inside `HookEngine.emit()`. Drifted/missing/symlinked files deny execution and strip trust immediately. Verified in `SG-18` regression test. |
+| `SG-19` | Medium | `packages/skills/src/index.ts` (`SkillManager.proposeLearnedSkill`) | `proposeLearnedSkill()` wrote `.shellgpt/skills-pending/<name>/SKILL.md` via `fs.writeFileSync` without symlink guards, left `instructions` / `evidenceSummary` unredacted against embedded credentials, and did not neutralize `---` YAML delimiters or `!`...`` / `!$(...)` shell interpolation tokens. | Added symlink checks on `.shellgpt/skills-pending`, entry directories, and `SKILL.md`, switched write to `O_NOFOLLOW` (`0o600`), redacted secrets, escaped YAML delimiter lines, and neutralized shell interpolation markers. Verified in `SG-19` regression test. |
+| `SG-20` | Medium | `packages/agents/src/setup-manager.ts`, `packages/telemetry/src/index.ts` | (1) `SetupManager.executeSetup()` treated `trusted-automation` mode as implicit consent to execute external package installers without `approved: true` (`--yes`); (2) `exportDiagnostics()` needed `O_NOFOLLOW` atomic write opening + workspace-scoped ancestor symlink checks (preserving macOS `/var -> /private/var` compatibility). | Required explicit `options.approved === true` for external installers regardless of permission mode, and hardened `exportDiagnostics()` with sensitive-path rejection, workspace-ancestor symlink checks, and `O_NOFOLLOW` mode-`0o600` file open. Verified in `SG-20` regression test. |
+
+## Environment & Operational Observations (Non-Defect Controls Verified)
+
+- **Antigravity / Codex / Hermes / REA Isolation**: Unauthenticated or broken runtimes (`AUTH_REQUIRED` / `BROKEN_INSTALLATION` / `NOT_INSTALLED`) never trigger silent host credential harvesting or sandbox bypasses.
+- **Mode D Privacy Boundaries**: Verified in `tests/integration/v5_providers_and_delegation.test.ts` that `dataSharingAllowed: false`, `local-only`, and `privacy-first` strategies exclude cloud workers and cloud endpoints strictly.
+- **Worktree Include Filtering**: Verified in `tests/compatibility/v5_parity_and_tui.test.ts` that `.worktreeinclude` delegates file opens through `PermissionEngine.safeReadFileSync()` (`O_NOFOLLOW`), copying safe assets while skipping `.env` and symlink escapes.
+- **Fail-Closed OS Sandboxing**: When `requireOsIsolation: true` is passed to `runSandboxedProcess()` without kernel isolation (`bwrap`/`unshare`/`sandbox-exec`), execution throws instead of silently downgrading.

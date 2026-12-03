@@ -7,5 +7,4 @@ while [ -L "$SOURCE" ]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd -P "$(dirname -- "$SOURCE")" && pwd)"
-ROOT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
-exec node --no-warnings "$ROOT_DIR/apps/cli/src/index.ts" "$@"
+exec node --no-warnings "$SCRIPT_DIR/bootstrap.mjs" "$@"

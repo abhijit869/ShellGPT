@@ -7,6 +7,7 @@ import { inventory, safeRead, type ConfigEntry, type EntryKind } from './files.t
 import { resolveSettings, CompatibilityModeSchema, type CompatibilityMode, type SettingsSource, type Resolution } from './settings.ts';
 export * from './settings.ts';
 export * from './files.ts';
+export * from './extensions.ts';
 
 export class ClaudeConfigCompatibilityEngine {
   readonly workspaceDir: string;

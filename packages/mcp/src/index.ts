@@ -5,8 +5,9 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { StreamableHTTPClientTransport, SSEClientTransport } from '@modelcontextprotocol/client';
 import { Ajv } from 'ajv';
+import writeFileAtomic from 'write-file-atomic';
 import { sanitizeUntrustedContent, type PermissionEngine } from '@shellgpt/permissions';
-import { buildScopedEnv } from '@shellgpt/sandbox';
+import { buildScopedEnv, killPid } from '@shellgpt/sandbox';
 import type { TelemetryManager } from '@shellgpt/telemetry';
 
 export type McpTransportType = 'stdio' | 'streamable-http' | 'sse';
@@ -189,7 +190,11 @@ export class McpManager {
         timeoutMs: cfg.timeoutMs,
       };
     }
-    fs.writeFileSync(this.configFilePath, JSON.stringify({ mcpServers }, null, 2), 'utf8');
+    writeFileAtomic.sync(
+      this.configFilePath,
+      JSON.stringify({ mcpServers }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    );
   }
 
   public addServer(config: McpServerConfig): void {
@@ -267,8 +272,29 @@ export class McpManager {
       if (config.transport !== 'stdio' && config.url && !this.permissions.isNetworkHostAllowed(config.url)) {
         throw new Error(`MCP server "${name}" network target "${config.url}" is blocked by network policy.`);
       }
-      if (config.transport === 'stdio' && this.permissions.getMode() === 'read-only') {
-        // Allow connecting only if explicitly trusted; stdio spawning checked cleanly
+      if (config.transport === 'stdio') {
+        if (this.permissions.getMode() === 'read-only') {
+          throw new Error(
+            `MCP stdio server "${name}" blocked by permission policy: spawning stdio server processes is prohibited in read-only mode.`,
+          );
+        }
+        const cmdLine = [config.command || '', ...(config.args || [])].join(' ').trim();
+        const risk = this.permissions.classifyCommandRisk(cmdLine);
+        if (risk.riskLevel === 'critical') {
+          const decision = await this.permissions.checkPermission({
+            id: `mcp_spawn_${crypto.randomUUID().slice(0, 8)}`,
+            actor: 'shellgpt',
+            category: risk.category,
+            target: cmdLine,
+            description: `Spawn stdio MCP server "${name}": ${cmdLine}`,
+            riskLevel: risk.riskLevel,
+          });
+          if (!decision.allowed) {
+            throw new Error(
+              `MCP stdio server "${name}" blocked by permission policy (${decision.decision}): ${decision.reason}`,
+            );
+          }
+        }
       }
     }
 
@@ -428,10 +454,14 @@ export class McpManager {
   public async disconnectServer(name: string): Promise<void> {
     const conn = this.connections.get(name);
     if (!conn) return;
+    const maybePid = (conn.transport as { pid?: number | null }).pid;
     try {
       await conn.client.close();
     } catch {
       // Ignore close errors
+    }
+    if (typeof maybePid === 'number' && maybePid > 0) {
+      killPid(maybePid, 'SIGTERM');
     }
     this.connections.delete(name);
     this.recordLog(name, 'Disconnected');

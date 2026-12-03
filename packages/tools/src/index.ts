@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import * as dns from 'node:dns/promises';
+import * as net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import * as diff from 'diff';
 import ignoreLib from 'ignore';
@@ -8,6 +10,7 @@ import { z } from 'zod';
 import { sanitizeUntrustedContent, type PermissionEngine } from '@shellgpt/permissions';
 import { runSandboxedProcess, type NetworkPolicy } from '@shellgpt/sandbox';
 import type { MemoryManager, TaskPlanStep } from '@shellgpt/memory';
+export * from './repo-index.ts';
 
 export interface CommandExecutionResult {
   commandLine: string;
@@ -416,6 +419,88 @@ export class CodingToolkit {
     };
   }
 
+  /**
+   * Selectively applies chosen hunk indices (0-based) from a unified diff with automatic checkpointing.
+   */
+  public async applySelectivePatch(
+    targetPath: string,
+    unifiedPatch: string,
+    hunkIndices: number[],
+    options: { actor?: string; sessionId?: string } = {},
+  ): Promise<{ path: string; applied: boolean; selectedHunks: number; checkpointId?: string }> {
+    const absPath = path.resolve(this.workspaceDir, targetPath);
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'write_file',
+      absPath,
+      `Apply selective patch (${hunkIndices.join(',')}) to ${targetPath}`,
+      'medium',
+    );
+    const parsed = diff.parsePatch(unifiedPatch);
+    if (!parsed.length) {
+      throw new Error(`No parseable patch hunks provided for ${targetPath}.`);
+    }
+    const first = parsed[0];
+    const selectedSet = new Set(hunkIndices);
+    const filteredHunks = first.hunks.filter((_h, idx) => selectedSet.has(idx));
+    if (filteredHunks.length === 0) {
+      throw new Error(`No valid hunk indices matched [${hunkIndices.join(', ')}] in patch for ${targetPath}.`);
+    }
+    const selectivePatch = diff.formatPatch({
+      ...first,
+      hunks: filteredHunks,
+    });
+    const res = await this.applyPatch(targetPath, selectivePatch, options);
+    return {
+      ...res,
+      selectedHunks: filteredHunks.length,
+    };
+  }
+
+  /**
+   * Creates a task-scoped checkpoint recording git HEAD and validates ownership on restore.
+   */
+  public createTaskScopedCheckpoint(
+    sessionId: string,
+    taskId: string,
+    label: string,
+    filePaths: string[],
+  ) {
+    if (!this.memory) {
+      throw new Error('MemoryManager is not configured on CodingToolkit.');
+    }
+    const status = this.gitStatus();
+    return this.memory.createCheckpoint(
+      sessionId,
+      `[task:${taskId}] ${label}`,
+      filePaths,
+      status.isRepo ? status.headCommit : undefined,
+    );
+  }
+
+  public async restoreTaskCheckpoint(
+    checkpointId: string,
+    options: { expectedSessionId?: string; actor?: string } = {},
+  ): Promise<{ restoredFiles: string[]; deletedFiles: string[] }> {
+    if (!this.memory) {
+      throw new Error('MemoryManager is not configured on CodingToolkit.');
+    }
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'write_file',
+      checkpointId,
+      `Restore checkpoint ${checkpointId}`,
+      'high',
+    );
+    if (options.expectedSessionId) {
+      const cps = this.memory.listCheckpoints(options.expectedSessionId);
+      if (!cps.some((c) => c.id === checkpointId)) {
+        throw new Error(`Checkpoint "${checkpointId}" does not belong to session "${options.expectedSessionId}".`);
+      }
+    }
+    return this.memory.restoreCheckpoint(checkpointId);
+  }
+
   public searchFiles(pattern = ''): string[] {
     const ig = ignoreLib();
     ig.add([
@@ -578,6 +663,46 @@ export class CodingToolkit {
     };
   }
 
+  private extractMappedIpv4(host: string): string {
+    const normalized = host.toLowerCase().replace(/^\[|\]$/g, '');
+    if (normalized.startsWith('::ffff:')) {
+      const tail = normalized.slice(7);
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) return tail;
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1], 16);
+        const lo = parseInt(hexPair[2], 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+    }
+    return normalized;
+  }
+
+  private classifyIpAddress(rawIp: string): 'metadata' | 'private' | 'public' {
+    const mapped = this.extractMappedIpv4(rawIp);
+    const v4 = net.isIPv4(mapped);
+    if (v4) {
+      const parts = mapped.split('.').map(Number);
+      const [a, b] = parts;
+      if (a === 169 && b === 254) return 'metadata';
+      if (a === 0) return 'metadata';
+      if (a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+        return 'private';
+      }
+      if (a === 100 && b >= 64 && b <= 127) return 'private';
+      if (a >= 224) return 'private';
+      return 'public';
+    }
+    if (net.isIPv6(mapped)) {
+      const lower = mapped.toLowerCase();
+      if (lower === '::' || lower === '0:0:0:0:0:0:0:0') return 'metadata';
+      if (/^fe[89ab][0-9a-f]?:/i.test(lower)) return 'metadata';
+      if (lower === '::1' || lower === '0:0:0:0:0:0:0:1') return 'private';
+      if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(lower) || /^ff[0-9a-f]{2}:/i.test(lower)) return 'private';
+    }
+    return 'public';
+  }
+
   private assertSafeHttpUrl(rawUrl: string): URL {
     let parsed: URL;
     try {
@@ -589,11 +714,15 @@ export class CodingToolkit {
       throw new Error(`Blocked unsafe URL protocol "${parsed.protocol}"; only http and https are permitted.`);
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const ipForm = this.extractMappedIpv4(host);
     if (
       host === '169.254.169.254' ||
       host === 'metadata.google.internal' ||
+      host === 'metadata.goog' ||
+      host === 'metadata.aws.internal' ||
       host.startsWith('169.254.') ||
-      host.startsWith('fe80:')
+      host.startsWith('fe80:') ||
+      (net.isIP(ipForm) > 0 && this.classifyIpAddress(ipForm) === 'metadata')
     ) {
       throw new Error(`Blocked access to link-local/cloud metadata host "${host}".`);
     }
@@ -603,6 +732,39 @@ export class CodingToolkit {
       );
     }
     return parsed;
+  }
+
+  private async verifyResolvedNetworkHost(parsed: URL): Promise<void> {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const mapped = this.extractMappedIpv4(host);
+    const ipsToCheck: string[] = [];
+
+    if (net.isIP(mapped) > 0) {
+      ipsToCheck.push(mapped);
+    } else if (net.isIP(host) > 0) {
+      ipsToCheck.push(host);
+    } else {
+      try {
+        const records = await dns.lookup(host, { all: true });
+        for (const rec of records) {
+          ipsToCheck.push(rec.address);
+        }
+      } catch {
+        // Offline / unresolved hostnames will be handled or reported cleanly by fetch()
+      }
+    }
+
+    for (const ip of ipsToCheck) {
+      const cls = this.classifyIpAddress(ip);
+      if (cls === 'metadata') {
+        throw new Error(`Blocked access to link-local/cloud metadata host "${host}" (resolved ${ip}).`);
+      }
+      if (cls === 'private' && !this.permissions.isHostExplicitlyAllowlisted(host)) {
+        throw new Error(
+          `Blocked SSRF target "${host}": non-public/internal IP "${ip}" requires explicit networkPolicy='allowlist' entry.`,
+        );
+      }
+    }
   }
 
   public async webFetch(
@@ -618,6 +780,7 @@ export class CodingToolkit {
       `Fetch documentation/URL ${currentUrl.toString()}`,
       'medium',
     );
+    await this.verifyResolvedNetworkHost(currentUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
     const onAbort = () => controller.abort();
@@ -639,6 +802,7 @@ export class CodingToolkit {
           `Follow redirect to ${currentUrl.toString()}`,
           'medium',
         );
+        await this.verifyResolvedNetworkHost(currentUrl);
         res = await fetch(currentUrl.toString(), {
           signal: controller.signal,
           redirect: 'manual',
@@ -888,10 +1052,105 @@ export class CodingToolkit {
     };
   }
 
+  private matchWorktreePattern(relPath: string, pattern: string): boolean {
+    const normRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const normPat = pattern.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!normPat) return false;
+    if (!normPat.includes('*') && !normPat.includes('?')) {
+      return normRel === normPat || normRel.startsWith(`${normPat}/`);
+    }
+    let out = '^';
+    for (let i = 0; i < normPat.length; i++) {
+      const ch = normPat[i];
+      if (ch === '*') {
+        if (normPat[i + 1] === '*') {
+          if (normPat[i + 2] === '/') {
+            out += '(?:.*/)?';
+            i += 2;
+          } else {
+            out += '.*';
+            i += 1;
+          }
+        } else {
+          out += '[^/]*';
+        }
+      } else if (ch === '?') {
+        out += '[^/]';
+      } else if ('\\^$.|+()[]{}'.includes(ch)) {
+        out += `\\${ch}`;
+      } else {
+        out += ch;
+      }
+    }
+    return new RegExp(`${out}(?:/.*)?$`).test(normRel);
+  }
+
+  private copyWorktreeIncludes(worktreeDir: string): string[] {
+    const includeAbs = path.join(this.workspaceDir, '.worktreeinclude');
+    if (!fs.existsSync(includeAbs)) return [];
+    let raw = '';
+    try {
+      raw = this.permissions.safeReadFileSync(includeAbs, 256 * 1024).toString('utf8');
+    } catch {
+      return [];
+    }
+    const patterns = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && !path.isAbsolute(l) && !l.includes('..'));
+    if (patterns.length === 0) return [];
+
+    // Collect non-symlink relative paths across workspace (including non-protected dotfiles listed explicitly)
+    const candidateFiles = new Set<string>(this.searchFiles());
+    for (const pat of patterns) {
+      if (!pat.includes('*') && !pat.includes('?')) {
+        const clean = pat.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+        const abs = path.resolve(this.workspaceDir, clean);
+        if (!abs.startsWith(this.workspaceDir + path.sep)) continue;
+        try {
+          if (fs.existsSync(abs) && !fs.lstatSync(abs).isSymbolicLink()) {
+            const st = fs.statSync(abs);
+            if (st.isFile()) candidateFiles.add(clean);
+            else if (st.isDirectory()) {
+              for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+                if (!entry.isSymbolicLink() && entry.isFile()) {
+                  candidateFiles.add(path.posix.join(clean, entry.name));
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore unreadable include paths
+        }
+      }
+    }
+
+    const copied: string[] = [];
+    const realWorktree = fs.realpathSync(worktreeDir);
+    for (const rel of candidateFiles) {
+      if (!patterns.some((pat) => this.matchWorktreePattern(rel, pat))) continue;
+      const srcAbs = path.resolve(this.workspaceDir, rel);
+      const dstAbs = path.resolve(realWorktree, rel);
+      if (!dstAbs.startsWith(realWorktree + path.sep)) continue;
+      try {
+        // Strictly enforce PermissionEngine protected-file & O_NOFOLLOW guarantees
+        const buf = this.permissions.safeReadFileSync(srcAbs);
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+        if (fs.existsSync(dstAbs) && fs.lstatSync(dstAbs).isSymbolicLink()) continue;
+        fs.writeFileSync(dstAbs, buf);
+        copied.push(rel);
+      } catch {
+        // Protected secret files, symlinks, or oversized files are intentionally skipped
+      }
+    }
+    return copied;
+  }
+
   public async createIsolatedWorktree(taskId: string): Promise<{
     worktreeDir: string;
     branchName?: string;
     isGitWorktree: boolean;
+    includedFiles?: string[];
   }> {
     const safeId = taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const worktreeBase = path.join(this.workspaceDir, '.shellgpt', 'worktrees');
@@ -907,7 +1166,8 @@ export class CodingToolkit {
         cwd: this.workspaceDir,
         stdio: 'ignore',
       });
-      return { worktreeDir, branchName, isGitWorktree: true };
+      const includedFiles = this.copyWorktreeIncludes(worktreeDir);
+      return { worktreeDir, branchName, isGitWorktree: true, includedFiles };
     } catch {
       // Fallback: copy safe workspace files so non-git workspaces still have context
       fs.mkdirSync(worktreeDir, { recursive: true });
@@ -921,7 +1181,8 @@ export class CodingToolkit {
           // Skip uncopyable files
         }
       }
-      return { worktreeDir, isGitWorktree: false };
+      const includedFiles = this.copyWorktreeIncludes(worktreeDir);
+      return { worktreeDir, isGitWorktree: false, includedFiles };
     }
   }
 

@@ -2,11 +2,37 @@ import { z } from 'zod';
 import type { ChatMessage, GenerateRequest, GenerateResponse, ToolCallRequest } from './index.ts';
 
 export function openAIHistory(messages: ChatMessage[]) {
-  return messages.map(m => ({
-    role: m.role, content: m.content,
-    ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
-    ...(m.toolCalls ? { tool_calls: m.toolCalls.map(t => ({ id: t.id, type: 'function', function: { name: t.name, arguments: JSON.stringify(t.arguments) } })) } : {}),
-  }));
+  return messages.map((m) => {
+    const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
+    const content: unknown = hasAttachments
+      ? [
+          ...(m.content ? [{ type: 'text', text: m.content }] : []),
+          ...m.attachments!.map((att) => ({
+            type: 'image_url',
+            image_url: {
+              url:
+                att.type === 'image_url' && att.url
+                  ? att.url
+                  : `data:${att.mimeType || 'image/png'};base64,${att.data || ''}`,
+            },
+          })),
+        ]
+      : m.content;
+    return {
+      role: m.role,
+      content,
+      ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
+      ...(m.toolCalls
+        ? {
+            tool_calls: m.toolCalls.map((t) => ({
+              id: t.id,
+              type: 'function',
+              function: { name: t.name, arguments: JSON.stringify(t.arguments) },
+            })),
+          }
+        : {}),
+    };
+  });
 }
 const Chunk = z.object({
   id: z.string().optional(),

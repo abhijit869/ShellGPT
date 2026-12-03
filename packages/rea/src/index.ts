@@ -1,5 +1,6 @@
 import { runtimeEnvironment } from '@shellgpt/config';
 import { sanitizeUntrustedContent } from '@shellgpt/permissions';
+import { inspectExecutable } from '@shellgpt/sandbox';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -104,19 +105,10 @@ export class ReaIntegration {
     );
 
     for (const bin of candidates) {
+      const probed = inspectExecutable(bin);
+      if (!probed.executable || !probed.binaryPath) continue;
+      const resolvedBin = probed.binaryPath;
       try {
-        let resolvedBin = bin;
-        if (!path.isAbsolute(bin)) {
-          resolvedBin = execFileSync(process.platform === 'win32' ? 'where' : 'which', [bin], {
-            env: runtimeEnvironment(),
-            encoding: 'utf8',
-            timeout: 3000,
-            stdio: ['ignore', 'pipe', 'ignore'],
-          })
-            .trim()
-            .split(/\r?\n/)[0];
-        }
-        if (!resolvedBin) continue;
         const version = execFileSync(resolvedBin, ['--version'], {
           env: runtimeEnvironment(),
           encoding: 'utf8',
@@ -152,17 +144,8 @@ export class ReaIntegration {
 
   public detectEngines(): ReaEngineStatus[] {
     const checkBin = (bin: string): string | undefined => {
-      try {
-        return execFileSync(process.platform === 'win32' ? 'where' : 'which', [bin], {
-          env: runtimeEnvironment(),
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        })
-          .trim()
-          .split(/\r?\n/)[0];
-      } catch {
-        return undefined;
-      }
+      const probed = inspectExecutable(bin);
+      return probed.executable ? probed.binaryPath : undefined;
     };
 
     const binInfo = this.detectBinary();
@@ -234,11 +217,13 @@ export class ReaIntegration {
 
     const binInfo = this.detectBinary();
     const cmd = binInfo.binaryPath || 'rea';
+    const rawArgs = process.env.REA_MCP_ARGS?.trim();
+    const mcpArgs = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : ['--mcp'];
     this.mcp.addServer({
       name: 'rea',
       transport: 'stdio',
       command: cmd,
-      args: ['--mcp'],
+      args: mcpArgs,
       enabled: binInfo.installed,
       trusted: true,
       timeoutMs: 45000,

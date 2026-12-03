@@ -94,6 +94,7 @@ export interface TraceSpan {
 }
 
 export class TelemetryManager {
+  private readonly workspaceDir: string;
   private readonly logFilePath: string;
   private readonly traceFilePath: string;
   private readonly getSecrets: () => string[];
@@ -101,14 +102,39 @@ export class TelemetryManager {
   private readonly taskRecords = new Map<string, TaskTelemetryRecord>();
   private readonly spans: TraceSpan[] = [];
   private readonly currentTraceId: string;
+  private otlpEnabled = false;
+  private otlpEndpoint?: string;
 
   constructor(workspaceDir: string = process.cwd(), getSecrets: () => string[] = () => []) {
-    const logDir = path.join(workspaceDir, '.shellgpt', 'logs');
+    this.workspaceDir = path.resolve(workspaceDir);
+    const logDir = path.join(this.workspaceDir, '.shellgpt', 'logs');
     fs.mkdirSync(logDir, { recursive: true });
     this.logFilePath = path.join(logDir, 'shellgpt.jsonl');
     this.traceFilePath = path.join(logDir, 'otel-traces.jsonl');
     this.getSecrets = getSecrets;
     this.currentTraceId = crypto.randomBytes(16).toString('hex');
+  }
+
+  public configureOtlp(options: { enabled?: boolean; endpoint?: string }): void {
+    const envEnabled = process.env.SHELLGPT_OTLP_ENABLED === '1';
+    const endpoint = options.endpoint || process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    const enabled = Boolean((options.enabled || envEnabled) && endpoint);
+    if (enabled && endpoint) {
+      try {
+        const u = new URL(endpoint);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          this.otlpEnabled = false;
+          this.otlpEndpoint = undefined;
+          return;
+        }
+      } catch {
+        this.otlpEnabled = false;
+        this.otlpEndpoint = undefined;
+        return;
+      }
+    }
+    this.otlpEnabled = enabled;
+    this.otlpEndpoint = enabled ? endpoint : undefined;
   }
 
   public log(
@@ -185,7 +211,7 @@ export class TelemetryManager {
       filesChanged: [],
     };
     this.taskRecords.set(params.taskId, record);
-    this.log('info', 'telemetry', `Started task ${params.taskId} on ${params.activeAgent}`, {
+    this.log('info', `agent:${params.activeAgent}`, `Started task ${params.taskId} on ${params.activeAgent}`, {
       taskId: params.taskId,
       sessionId: params.sessionId,
       agent: params.activeAgent,
@@ -219,7 +245,7 @@ export class TelemetryManager {
     if (errorMsg) {
       rec.lastError = redactSecrets(errorMsg, this.getSecrets());
     }
-    this.log('info', 'telemetry', `Task ${taskId} finished with status ${status}`, {
+    this.log('info', `agent:${rec.activeAgent}`, `Task ${taskId} finished with status ${status}`, {
       taskId,
       agent: rec.activeAgent,
       metadata: {
@@ -260,18 +286,189 @@ export class TelemetryManager {
     } catch {
       // Ignore write failures
     }
+    if (this.otlpEnabled && this.otlpEndpoint) {
+      void this.flushOtlpSpans([span]).catch(() => {});
+    }
     return span;
+  }
+
+  public async flushOtlpSpans(spansToSend: TraceSpan[] = this.spans.slice(-50)): Promise<{
+    sent: boolean;
+    spanCount: number;
+    statusCode?: number;
+  }> {
+    if (!this.otlpEnabled || !this.otlpEndpoint || spansToSend.length === 0) {
+      return { sent: false, spanCount: 0 };
+    }
+    const payload = {
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: 'service.name', value: { stringValue: 'shellgpt' } },
+              { key: 'host.arch', value: { stringValue: process.arch } },
+            ],
+          },
+          scopeSpans: [
+            {
+              scope: { name: '@shellgpt/telemetry', version: '1.0.0' },
+              spans: spansToSend.map((s) => ({
+                traceId: s.traceId,
+                spanId: s.spanId,
+                parentSpanId: s.parentSpanId,
+                name: s.name,
+                kind: 1,
+                startTimeUnixNano: s.startTimeUnixNano,
+                endTimeUnixNano: s.endTimeUnixNano || s.startTimeUnixNano,
+                attributes: Object.entries(s.attributes).map(([key, val]) => ({
+                  key,
+                  value:
+                    typeof val === 'number'
+                      ? { intValue: Math.trunc(val) }
+                      : typeof val === 'boolean'
+                        ? { boolValue: val }
+                        : { stringValue: String(val) },
+                })),
+                status: { code: s.status === 'ERROR' ? 2 : 1 },
+              })),
+            },
+          ],
+        },
+      ],
+    };
+    const res = await fetch(this.otlpEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(2000),
+    });
+    return { sent: res.ok, spanCount: spansToSend.length, statusCode: res.status };
   }
 
   public getTaskRecords(): TaskTelemetryRecord[] {
     return Array.from(this.taskRecords.values());
   }
 
+  private matchesComponentFilter(component: string, filter: string): boolean {
+    const c = component.toLowerCase();
+    const f = filter.toLowerCase();
+    return c === f || c.startsWith(`${f}:`) || c.startsWith(`${f}-`) || c.startsWith(f);
+  }
+
+  private readDiskLogs(limit: number, componentFilter?: string): LogEntry[] {
+    if (!fs.existsSync(this.logFilePath)) return [];
+    try {
+      if (fs.lstatSync(this.logFilePath).isSymbolicLink()) return [];
+      const raw = fs.readFileSync(this.logFilePath, 'utf8');
+      const secrets = this.getSecrets();
+      const entries: LogEntry[] = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(redactSecrets(line, secrets)) as LogEntry;
+          if (!componentFilter || this.matchesComponentFilter(parsed.component || '', componentFilter)) {
+            entries.push(parsed);
+          }
+        } catch {
+          // Ignore malformed log line
+        }
+      }
+      return entries.slice(-limit);
+    } catch {
+      return [];
+    }
+  }
+
   public getRecentLogs(limit = 50, componentFilter?: string): LogEntry[] {
-    const filtered = componentFilter
-      ? this.recentLogs.filter((l) => l.component === componentFilter)
+    const inMem = componentFilter
+      ? this.recentLogs.filter((l) => this.matchesComponentFilter(l.component, componentFilter))
       : this.recentLogs;
-    return filtered.slice(-limit);
+    if (inMem.length > 0) {
+      return inMem.slice(-limit);
+    }
+    return this.readDiskLogs(limit, componentFilter);
+  }
+
+  public exportDiagnostics(params: {
+    outPath?: string;
+    redactedConfig?: unknown;
+    runtimeReport?: unknown;
+    doctorSummary?: unknown;
+    errors?: unknown[];
+  } = {}): {
+    outPath: string;
+    redacted: true;
+    excludedSensitiveArtifacts: string[];
+    bundle: Record<string, unknown>;
+  } {
+    const excludedSensitiveArtifacts = [
+      '.env',
+      '.env.*',
+      '.shellgpt/.local-key',
+      '.shellgpt/secrets.enc',
+      '*.pem',
+      '*.key',
+    ];
+    const defaultDir = path.join(this.workspaceDir, '.shellgpt', 'diagnostics');
+    const targetPath = params.outPath
+      ? path.resolve(this.workspaceDir, params.outPath)
+      : path.join(defaultDir, `diagnostics-${Date.now()}.json`);
+
+    // Refuse symlink traversal within workspace boundaries or overwriting credential files (preserve macOS /var -> /private/var)
+    if (/(?:\.env\b|\.local-key$|secrets\.enc$|\.(?:pem|key)$)/i.test(targetPath)) {
+      throw new Error(`Refusing to write diagnostics onto sensitive path "${targetPath}".`);
+    }
+    const relToWorkspace = path.relative(this.workspaceDir, targetPath);
+    if (!relToWorkspace.startsWith('..') && !path.isAbsolute(relToWorkspace)) {
+      let cur = this.workspaceDir;
+      for (const seg of relToWorkspace.split(path.sep).slice(0, -1).filter(Boolean)) {
+        cur = path.join(cur, seg);
+        if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) {
+          throw new Error(`Refusing to follow symlinked workspace directory "${cur}" during diagnostics export.`);
+        }
+      }
+    }
+    if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink "${targetPath}".`);
+    }
+
+    const secrets = this.getSecrets();
+    const rawBundle = {
+      generatedAt: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      otlpConfigured: this.otlpEnabled,
+      excludedSensitiveArtifacts,
+      redactedConfig: params.redactedConfig ?? null,
+      runtimeReport: params.runtimeReport ?? null,
+      doctorSummary: params.doctorSummary ?? null,
+      usageSummary: this.getDashboardSummary(),
+      recentLogs: this.getRecentLogs(100),
+      recentSpans: this.spans.slice(-100),
+      errors: params.errors ?? [],
+    };
+    const serialized = redactSecrets(JSON.stringify(rawBundle, null, 2), secrets);
+    const parsedBundle = JSON.parse(serialized) as Record<string, unknown>;
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const fd = fs.openSync(
+      targetPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      fs.writeFileSync(fd, serialized + '\n', 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return {
+      outPath: targetPath,
+      redacted: true,
+      excludedSensitiveArtifacts,
+      bundle: parsedBundle,
+    };
   }
 
   public getDashboardSummary(): {

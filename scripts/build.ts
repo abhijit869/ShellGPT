@@ -26,5 +26,7 @@ console.log(`- Verified ${Object.keys(BUILTIN_WORKER_ROLES).length} configurable
 console.log(`- Verified CLI help output (${getCliHelpText().split('\n').length} lines)`);
 
 const binPath = path.join(rootDir, 'bin', 'shellgpt');
+const bootstrapPath = path.join(rootDir, 'bin', 'bootstrap.mjs');
 fs.chmodSync(binPath, 0o755);
-console.log(`- Executable ready at ${binPath}`);
+fs.chmodSync(bootstrapPath, 0o755);
+console.log(`- Executable ready at ${binPath} (bootstrap=${bootstrapPath})`);

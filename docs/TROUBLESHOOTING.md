@@ -2,7 +2,7 @@
 
 ## 1. Installation & Cross-Platform Usage
 
-ShellGPT V4 runs on **Node.js >= 22.0.0** (using built-in `node:sqlite` and native TypeScript type stripping) and **Python 3.10+** (for legacy bridges and optional sidecars).
+ShellGPT V5 runs on **Node.js >= 22.0.0** (using built-in `node:sqlite` and native TypeScript type stripping) and **Python 3.10+** (for legacy bridges and optional sidecars).
 
 ### Linux / macOS / WSL
 
@@ -26,10 +26,10 @@ node -v
 npm install
 npm run build
 
-# Run directly via Node or link globally via npm:
-node .\apps\cli\src\index.ts doctor
-npm link
-shellgpt doctor
+# Install %USERPROFILE%\.local\bin\shellgpt.cmd or use bin\shellgpt.cmd directly:
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+.\bin\shellgpt.cmd doctor
+.\bin\shellgpt.cmd runtime list --json
 ```
 
 ### Accessibility & Terminal Colors
@@ -57,10 +57,15 @@ Register named credential profiles with per-profile priorities and spend limits:
 
 ```bash
 ./bin/shellgpt secret set OPENAI_WORK_KEY "sk-..."
-./bin/shellgpt profile add openai-work openai OPENAI_WORK_KEY 10 25.00
+./bin/shellgpt profile add openai-work openai OPENAI_WORK_KEY 10 25.00 --expires 2027-01-01T00:00:00Z
 ./bin/shellgpt profile use openai-work
 ./bin/shellgpt profile list
+./bin/shellgpt profile remove openai-work
 ./bin/shellgpt route explain
+./bin/shellgpt runtime list --json
+./bin/shellgpt setup --dry-run
+./bin/shellgpt logs agent
+./bin/shellgpt diagnostics export
 ```
 
 ### Mode B — Google Antigravity Primary Brain

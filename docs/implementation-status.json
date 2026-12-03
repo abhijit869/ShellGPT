@@ -1,15 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "project": "ShellGPT",
+  "releaseTrack": "V6",
   "version": "1.0.0",
-  "generatedAt": "2026-12-03T09:27:00Z",
+  "generatedAt": "2026-12-03T14:05:00Z",
   "statusCategories": [
-    "Working and verified",
-    "Implemented but untested",
-    "Partially implemented",
-    "Not implemented",
-    "Unsupported by the installed integration",
-    "Blocked by external authentication or dependencies"
+    "LIVE_VERIFIED",
+    "FIXTURE_VERIFIED",
+    "UNIT_VERIFIED",
+    "BLOCKED",
+    "UNSUPPORTED",
+    "LICENSE_RESTRICTED"
   ],
   "environment": {
     "os": "linux",
@@ -259,13 +260,45 @@
       ]
     },
     {
+      "name": "Extensible V5 Runtime Discovery, Setup, Observability & Security Round 2",
+      "package": "@shellgpt/agents, @shellgpt/telemetry, @shellgpt/plugins, @shellgpt/hooks, @shellgpt/skills, @shellgpt/core",
+      "status": "UNIT_VERIFIED",
+      "features": [
+        { "name": "RuntimeCapabilityRegistry (13 dimensions across 11 states)", "status": "UNIT_VERIFIED" },
+        { "name": "Host-Aware SetupManager & Explicit Installer Consent (SG-20)", "status": "UNIT_VERIFIED" },
+        { "name": "Codex app-server JSON-RPC 2.0 Transport & Approvals", "status": "FIXTURE_VERIFIED" },
+        { "name": "Anthropic SSE, Gemini SSE, OpenAI Responses SSE & Protocol Plugins", "status": "FIXTURE_VERIFIED" },
+        { "name": "Mode D Privacy & dataSharingAllowed Cloud-Worker Gates", "status": "UNIT_VERIFIED" },
+        { "name": "Persistent Stdio MCP Server (shellgpt mcp server)", "status": "FIXTURE_VERIFIED" },
+        { "name": "Path-scoped .claude/rules, .worktreeinclude, Custom Agents, Output Styles, Marketplace, /remember", "status": "UNIT_VERIFIED" },
+        { "name": "Filtered JSONL Logs, Redacted Diagnostics Export, Opt-In OTLP, Benchmarks", "status": "UNIT_VERIFIED" },
+        { "name": "V5 Red Team Remediations (SG-17 Plugin TOCTOU, SG-18 Hook TOCTOU, SG-19 Skill Hygiene, SG-20 Setup Consent)", "status": "UNIT_VERIFIED" }
+      ]
+    },
+    {
+      "name": "V6 Autonomous Intelligence, Packaging, Adaptive Routing & Security Round 3",
+      "package": "@shellgpt/core, @shellgpt/agents, @shellgpt/router, @shellgpt/tools, @shellgpt/memory, @shellgpt/skills, apps/cli",
+      "status": "UNIT_VERIFIED",
+      "features": [
+        { "name": "FIXTURE_VERIFIED vs LIVE_VERIFIED Separation, setup.repairRuntime & shellgpt verify live", "status": "UNIT_VERIFIED" },
+        { "name": "Standalone Tarball Packaging (.npmignore, bin/bootstrap.mjs registerHooks, clean install E2E)", "status": "UNIT_VERIFIED" },
+        { "name": "6 Autonomous Team Modes (solo|pair|full|review|redteam|auto), Priority DAG & WAITING_FOR_APPROVAL Crash Recovery", "status": "UNIT_VERIFIED" },
+        { "name": "Adaptive & Max-Quality Router V6, SQLite routing_outcomes Learning & Data Classification Boundaries", "status": "UNIT_VERIFIED" },
+        { "name": "Incremental Local RepoIndex & CanonicalContextEngine V6", "status": "UNIT_VERIFIED" },
+        { "name": "14-Category CommandPalette, Display Modes, Color Diffs, Narrow-Width Resize & Prompt History Search", "status": "UNIT_VERIFIED" },
+        { "name": "PROPOSED->REVIEWED->APPROVED->ENABLED Skill Lifecycle, $ARGUMENTS, Selective Hunk Patch & Gated Self-Healing", "status": "UNIT_VERIFIED" },
+        { "name": "Lazy CLI Startup Optimization (cli_subprocess_version 739.0ms -> 134.7ms)", "status": "UNIT_VERIFIED" },
+        { "name": "V6 Red Team Round 3 Remediations (SG-21 review.json Path Lock, SG-22 verify live --export Bounds, SG-23 RepoIndex Parent Symlink Lock)", "status": "UNIT_VERIFIED" }
+      ]
+    },
+    {
       "name": "Preserved Legacy Bridges",
       "package": "root (server.py, gateway.py)",
-      "status": "Working and verified",
+      "status": "UNIT_VERIFIED",
       "features": [
-        { "name": "Claude Code Text Bridge (server.py)", "status": "Working and verified" },
-        { "name": "Claude Code Model Provider Gateway (gateway.py)", "status": "Working and verified" },
-        { "name": "All 11 Python Tests (test_gateway.py, test_server.py)", "status": "Working and verified" }
+        { "name": "Claude Code Text Bridge (server.py)", "status": "UNIT_VERIFIED" },
+        { "name": "Claude Code Model Provider Gateway (gateway.py)", "status": "UNIT_VERIFIED" },
+        { "name": "All 11 Python Tests (test_gateway.py, test_server.py)", "status": "UNIT_VERIFIED" }
       ]
     }
   ]

@@ -4,7 +4,13 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import type { PermissionEngine } from '@shellgpt/permissions';
-import { buildScopedEnv, killProcessTree } from '@shellgpt/sandbox';
+import {
+  buildScopedEnv,
+  killProcessTree,
+  inspectExecutable,
+  captureWorkspaceSnapshot,
+  diffWorkspaceSnapshots,
+} from '@shellgpt/sandbox';
 import type {
   AgentCapabilities,
   AgentEvent,
@@ -30,6 +36,12 @@ export interface HermesAdapterOptions {
   defaultModel?: string;
   hermesHome?: string;
   permissions?: PermissionEngine;
+  mcpServers?: Array<{
+    name: string;
+    command: string;
+    args: string[];
+    env?: Array<{ name: string; value: string }>;
+  }>;
 }
 
 interface PendingRpc {
@@ -51,8 +63,16 @@ export class HermesAdapter implements AgentRuntime {
   private readonly defaultModel: string;
   private readonly hermesHome: string;
   private readonly permissions?: PermissionEngine;
+  private readonly mcpServers: Array<{
+    name: string;
+    command: string;
+    args: string[];
+    env?: Array<{ name: string; value: string }>;
+  }>;
   private readonly sessions = new Map<string, AgentSession>();
   private readonly activeProcesses = new Map<string, ChildProcess>();
+  private readonly activeRemoteSessions = new Map<string, string>();
+  private lastAgentCapabilities: Record<string, unknown> = {};
 
   constructor(options: HermesAdapterOptions = {}) {
     this.workspaceDir = path.resolve(options.workspaceDir || process.cwd());
@@ -63,6 +83,7 @@ export class HermesAdapter implements AgentRuntime {
       options.hermesHome || process.env.HERMES_HOME || path.join(os.homedir(), '.hermes'),
     );
     this.permissions = options.permissions;
+    this.mcpServers = options.mcpServers || [];
   }
 
   public async initialize(): Promise<void> {
@@ -75,31 +96,13 @@ export class HermesAdapter implements AgentRuntime {
     }
     const candidates = [this.binaryHint, 'hermes-acp', 'hermes'];
     for (const bin of candidates) {
-      try {
-        if (path.isAbsolute(bin)) {
-          if (fs.existsSync(bin)) {
-            return {
-              command: bin,
-              args: bin.endsWith('hermes-acp') ? [] : ['acp'],
-              found: true,
-            };
-          }
-        } else {
-          const found = execFileSync('which', [bin], {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: 2000,
-          }).trim();
-          if (found) {
-            return {
-              command: found,
-              args: bin.endsWith('hermes-acp') ? [] : ['acp'],
-              found: true,
-            };
-          }
-        }
-      } catch {
-        continue;
+      const probed = inspectExecutable(bin);
+      if (probed.executable && probed.binaryPath) {
+        return {
+          command: probed.binaryPath,
+          args: bin.endsWith('hermes-acp') || probed.binaryPath.endsWith('hermes-acp') ? [] : ['acp'],
+          found: true,
+        };
       }
     }
     return { command: this.binaryHint, args: ['acp'], found: false };
@@ -183,7 +186,7 @@ export class HermesAdapter implements AgentRuntime {
       supportsToolCalling: true,
       supportsSessions: true,
       supportsSubagentDelegation: false,
-      supportedModels: [this.defaultModel],
+      supportedModels: st.installed ? [this.defaultModel] : [],
       specializations: ['research', 'coding', 'skills', 'memory', 'general'],
       diagnostic: st.diagnostic,
     };
@@ -214,8 +217,23 @@ export class HermesAdapter implements AgentRuntime {
   public cancelTask(taskId: string): boolean {
     const child = this.activeProcesses.get(taskId);
     if (!child) return false;
+    const remoteSessionId = this.activeRemoteSessions.get(taskId);
+    if (remoteSessionId && child.stdin?.writable) {
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/cancel',
+            params: { sessionId: remoteSessionId },
+          }) + '\n',
+        );
+      } catch {
+        // Ignore write error before forced termination
+      }
+    }
     killProcessTree(child, 'SIGKILL');
     this.activeProcesses.delete(taskId);
+    this.activeRemoteSessions.delete(taskId);
     return true;
   }
 
@@ -298,8 +316,11 @@ export class HermesAdapter implements AgentRuntime {
       denyNetwork: this.permissions?.getMode() === 'sandbox',
     });
 
+    const execWorkspace = task.workspaceDir || this.workspaceDir;
+    const beforeSnap = captureWorkspaceSnapshot(execWorkspace);
+
     const child = spawn(launch.command, launch.args, {
-      cwd: task.workspaceDir || this.workspaceDir,
+      cwd: execWorkspace,
       env,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -311,7 +332,8 @@ export class HermesAdapter implements AgentRuntime {
     let buffer = '';
     let stderr = '';
     let textOut = '';
-    let remoteSessionId = task.sessionId;
+    const existingSession = this.sessions.get(task.sessionId);
+    let remoteSessionId = existingSession?.externalThreadId || task.sessionId;
     const toolEvents: Array<{ name: string; args: Record<string, unknown>; output?: string }> = [];
 
     const sendJson = (payload: Record<string, unknown>) => {
@@ -462,21 +484,46 @@ export class HermesAdapter implements AgentRuntime {
         timestamp: new Date().toISOString(),
       });
 
-      await callRpc('initialize', {
+      const initResp = (await callRpc('initialize', {
         protocolVersion: 1,
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
         },
         clientInfo: { name: 'ShellGPT', version: '1.0.0' },
-      });
+      })) as { agentCapabilities?: Record<string, unknown> } | undefined;
 
-      const sessResp = (await callRpc('session/new', {
-        cwd: task.workspaceDir || this.workspaceDir,
-        mcpServers: [],
-      })) as { sessionId?: string };
-      if (sessResp?.sessionId) {
-        remoteSessionId = sessResp.sessionId;
+      this.lastAgentCapabilities = initResp?.agentCapabilities || {};
+      const supportsLoadSession = Boolean(this.lastAgentCapabilities.loadSession);
+      let sessionEstablished = false;
+
+      if (supportsLoadSession && existingSession?.externalThreadId) {
+        try {
+          await callRpc('session/load', {
+            sessionId: existingSession.externalThreadId,
+            cwd: execWorkspace,
+            mcpServers: task.allowSubagentDelegation === false ? [] : this.mcpServers,
+          });
+          remoteSessionId = existingSession.externalThreadId;
+          sessionEstablished = true;
+        } catch {
+          sessionEstablished = false;
+        }
+      }
+
+      if (!sessionEstablished) {
+        const sessResp = (await callRpc('session/new', {
+          cwd: execWorkspace,
+          mcpServers: task.allowSubagentDelegation === false ? [] : this.mcpServers,
+        })) as { sessionId?: string };
+        if (sessResp?.sessionId) {
+          remoteSessionId = sessResp.sessionId;
+        }
+      }
+      this.activeRemoteSessions.set(task.taskId, remoteSessionId);
+      if (existingSession) {
+        existingSession.externalThreadId = remoteSessionId;
+        existingSession.updatedAt = new Date().toISOString();
       }
 
       const fullPrompt = [
@@ -502,6 +549,8 @@ export class HermesAdapter implements AgentRuntime {
 
       // Clean shutdown
       killProcessTree(child, 'SIGTERM');
+      const afterSnap = captureWorkspaceSnapshot(execWorkspace);
+      const verifiedModifiedFiles = task.readOnly ? [] : diffWorkspaceSnapshots(beforeSnap, afterSnap);
 
       return {
         taskId: task.taskId,
@@ -513,7 +562,7 @@ export class HermesAdapter implements AgentRuntime {
         status: 'completed',
         summary: textOut.slice(0, 500) || 'Hermes ACP turn completed.',
         responseText: textOut,
-        filesModified: [],
+        filesModified: verifiedModifiedFiles,
         commandsExecuted: [],
         testOutcomes: [],
         errors: [],
@@ -567,6 +616,7 @@ export class HermesAdapter implements AgentRuntime {
       }
       pending.clear();
       this.activeProcesses.delete(task.taskId);
+      this.activeRemoteSessions.delete(task.taskId);
     }
   }
 }

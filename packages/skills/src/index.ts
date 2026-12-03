@@ -1,5 +1,6 @@
 import { ClaudeConfigCompatibilityEngine, type CompatibilityMode } from '../../claude-compat/src/index.ts';
 import { sanitizeUntrustedContent } from '@shellgpt/permissions';
+import { redactSecrets } from '@shellgpt/telemetry';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -16,6 +17,31 @@ export interface SkillDefinition {
   agentScope?: string[];
   dependencies?: string[];
   fullContent?: string; // Loaded on-demand via progressive disclosure
+}
+
+export type LearnedSkillReviewStatus =
+  | 'PROPOSED'
+  | 'REVIEWED'
+  | 'APPROVED'
+  | 'ENABLED'
+  | 'REJECTED'
+  | 'DISABLED';
+
+export interface LearnedSkillReviewRecord {
+  name: string;
+  status: LearnedSkillReviewStatus;
+  pendingPath: string;
+  reviewPath: string;
+  approvedPath?: string;
+  sourceTask: string;
+  evidence: string;
+  scope: 'workspace' | 'session';
+  applicableTools: string[];
+  requiredPermissions: string[];
+  securityReviewStatus: 'clean' | 'neutralized_warnings';
+  reviewNotes?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 const SAFE_SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -302,6 +328,25 @@ export class SkillManager {
     return skill;
   }
 
+  /**
+   * Renders skill content with Claude-compatible `$ARGUMENTS` and `$1..$9` substitution safely.
+   */
+  public loadSkillContent(
+    name: string,
+    rawArgs = '',
+  ): { skill: SkillDefinition; renderedContent: string } | undefined {
+    const skill = this.activateSkill(name);
+    if (!skill || !skill.fullContent) return undefined;
+    const trimmed = rawArgs.trim();
+    const positional =
+      trimmed.match(/"[^"]*"|'[^']*'|\S+/g)?.map((t) => t.replace(/^["']|["']$/g, '')) ?? [];
+    let rendered = skill.fullContent.replace(/\$ARGUMENTS\b/g, trimmed);
+    for (let i = 1; i <= 9; i++) {
+      rendered = rendered.replace(new RegExp(`\\$${i}\\b`, 'g'), positional[i - 1] ?? '');
+    }
+    return { skill, renderedContent: rendered };
+  }
+
   public installLocalSkill(params: {
     name: string;
     description: string;
@@ -342,5 +387,289 @@ export class SkillManager {
     };
     this.skills.set(params.name, def);
     return def;
+  }
+
+  private writeNoFollowFile(filePath: string, content: string): void {
+    if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked target: ${filePath}`);
+    }
+    const fd = fs.openSync(
+      filePath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * Hermes-inspired reviewable skill learning V6:
+   * PROPOSED -> REVIEWED -> APPROVED -> ENABLED (plus REJECTED / DISABLED).
+   */
+  public proposeLearnedSkill(params: {
+    name: string;
+    description: string;
+    instructions: string;
+    evidenceSummary?: string;
+    sourceTask?: string;
+    scope?: 'workspace' | 'session';
+    applicableTools?: string[];
+    requiredPermissions?: string[];
+  }): {
+    pendingPath: string;
+    reviewPath: string;
+    name: string;
+    status: LearnedSkillReviewStatus;
+    review: LearnedSkillReviewRecord;
+  } {
+    if (!SAFE_SKILL_NAME.test(params.name)) {
+      throw new Error(
+        `Invalid skill name "${params.name}". Skill names must match ${SAFE_SKILL_NAME.source}.`,
+      );
+    }
+    const shellgptRoot = path.join(this.workspaceDir, '.shellgpt');
+    if (fs.existsSync(shellgptRoot) && fs.lstatSync(shellgptRoot).isSymbolicLink()) {
+      throw new Error('Refusing symlinked .shellgpt directory.');
+    }
+    const pendingRoot = path.join(shellgptRoot, 'skills-pending');
+    if (fs.existsSync(pendingRoot) && fs.lstatSync(pendingRoot).isSymbolicLink()) {
+      throw new Error('Refusing symlinked pending skills directory.');
+    }
+    const dir = path.resolve(pendingRoot, params.name);
+    if (!dir.startsWith(pendingRoot + path.sep)) {
+      throw new Error('Unsafe pending skill path.');
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.lstatSync(dir).isSymbolicLink()) {
+      throw new Error('Refusing symlinked pending skill entry directory.');
+    }
+    const pendingPath = path.join(dir, 'SKILL.md');
+    const reviewPath = path.join(dir, 'review.json');
+    if (
+      (fs.existsSync(pendingPath) && fs.lstatSync(pendingPath).isSymbolicLink()) ||
+      (fs.existsSync(reviewPath) && fs.lstatSync(reviewPath).isSymbolicLink())
+    ) {
+      throw new Error('Refusing symlinked pending SKILL.md or review target.');
+    }
+    const safeDesc = sanitizeUntrustedContent(params.description, `learned:${params.name}`).sanitized
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 240);
+    const neutralizeBody = (raw: string): string =>
+      redactSecrets(raw)
+        .replace(/^\s*---\s*$/gm, '\\---')
+        .replace(/!\$\(/g, '!\\$(')
+        .replace(/!`/g, '!\\`');
+    const safeInstructions = neutralizeBody(params.instructions);
+    const safeEvidence = params.evidenceSummary ? neutralizeBody(params.evidenceSummary) : '';
+    const hadDangerousPatterns =
+      safeInstructions !== params.instructions ||
+      (params.evidenceSummary ? safeEvidence !== params.evidenceSummary : false);
+    const securityReviewStatus: LearnedSkillReviewRecord['securityReviewStatus'] = hadDangerousPatterns
+      ? 'neutralized_warnings'
+      : 'clean';
+
+    const content = [
+      `---`,
+      `name: ${params.name}`,
+      `description: >-`,
+      `  ${safeDesc}`,
+      `version: "1.0.0"`,
+      `review_status: PROPOSED`,
+      `---`,
+      ``,
+      safeInstructions,
+      ...(safeEvidence ? ['', `## Learning Evidence`, safeEvidence] : []),
+      ``,
+    ].join('\n');
+    this.writeNoFollowFile(pendingPath, content);
+
+    const now = new Date().toISOString();
+    const review: LearnedSkillReviewRecord = {
+      name: params.name,
+      status: 'PROPOSED',
+      pendingPath,
+      reviewPath,
+      sourceTask: redactSecrets(params.sourceTask || 'user-learned-workflow'),
+      evidence: safeEvidence || 'Recorded during workspace engineering execution.',
+      scope: params.scope || 'workspace',
+      applicableTools: params.applicableTools ?? [],
+      requiredPermissions: params.requiredPermissions ?? [],
+      securityReviewStatus,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.writeNoFollowFile(reviewPath, JSON.stringify(review, null, 2));
+    return { pendingPath, reviewPath, name: params.name, status: 'PROPOSED', review };
+  }
+
+  private readReviewMetadata(name: string): LearnedSkillReviewRecord | undefined {
+    if (!SAFE_SKILL_NAME.test(name)) return undefined;
+    const pendingDir = path.join(this.workspaceDir, '.shellgpt', 'skills-pending', name);
+    const reviewPath = path.join(pendingDir, 'review.json');
+    const pendingPath = path.join(pendingDir, 'SKILL.md');
+    if (fs.existsSync(reviewPath) && !fs.lstatSync(reviewPath).isSymbolicLink()) {
+      try {
+        const raw = JSON.parse(this.safeReadSkillFile(reviewPath)) as LearnedSkillReviewRecord;
+        // Canonicalize paths locally so untrusted review.json fields cannot redirect file I/O
+        return {
+          ...raw,
+          name,
+          pendingPath,
+          reviewPath,
+        };
+      } catch {
+        // Fallback below
+      }
+    }
+    if (fs.existsSync(pendingPath)) {
+      const now = new Date().toISOString();
+      return {
+        name,
+        status: 'PROPOSED',
+        pendingPath,
+        reviewPath,
+        sourceTask: 'legacy-pending-skill',
+        evidence: '',
+        scope: 'workspace',
+        applicableTools: [],
+        requiredPermissions: [],
+        securityReviewStatus: 'clean',
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+    return undefined;
+  }
+
+  public listPendingLearnedSkills(): Array<{
+    name: string;
+    filePath: string;
+    status: LearnedSkillReviewStatus;
+    securityReviewStatus: string;
+    sourceTask: string;
+  }> {
+    const shellgptRoot = path.join(this.workspaceDir, '.shellgpt');
+    if (fs.existsSync(shellgptRoot) && fs.lstatSync(shellgptRoot).isSymbolicLink()) {
+      throw new Error('Refusing symlinked .shellgpt directory.');
+    }
+    const pendingRoot = path.join(shellgptRoot, 'skills-pending');
+    if (!fs.existsSync(pendingRoot) || fs.lstatSync(pendingRoot).isSymbolicLink()) return [];
+    const out: Array<{
+      name: string;
+      filePath: string;
+      status: LearnedSkillReviewStatus;
+      securityReviewStatus: string;
+      sourceTask: string;
+    }> = [];
+    for (const entry of fs.readdirSync(pendingRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !SAFE_SKILL_NAME.test(entry.name)) continue;
+      const skillMd = path.join(pendingRoot, entry.name, 'SKILL.md');
+      if (fs.existsSync(skillMd)) {
+        const meta = this.readReviewMetadata(entry.name);
+        out.push({
+          name: entry.name,
+          filePath: skillMd,
+          status: meta?.status || 'PROPOSED',
+          securityReviewStatus: meta?.securityReviewStatus || 'clean',
+          sourceTask: meta?.sourceTask || 'unknown',
+        });
+      }
+    }
+    return out;
+  }
+
+  public reviewLearnedSkill(
+    name: string,
+    reviewNotes = 'Reviewed for safety and clarity',
+  ): LearnedSkillReviewRecord | undefined {
+    const meta = this.readReviewMetadata(name);
+    if (!meta || !fs.existsSync(meta.pendingPath)) return undefined;
+    meta.status = 'REVIEWED';
+    meta.reviewNotes = redactSecrets(reviewNotes);
+    meta.updatedAt = new Date().toISOString();
+    this.writeNoFollowFile(meta.reviewPath, JSON.stringify(meta, null, 2));
+    return meta;
+  }
+
+  public editLearnedSkill(
+    name: string,
+    patch: { description?: string; instructions?: string },
+  ): LearnedSkillReviewRecord | undefined {
+    const meta = this.readReviewMetadata(name);
+    if (!meta || !fs.existsSync(meta.pendingPath)) return undefined;
+    const parsed = this.parseSkillFile(meta.pendingPath, 'workspace');
+    const currentRaw = this.safeReadSkillFile(meta.pendingPath);
+    const bodyMatch = /^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]*)$/.exec(currentRaw);
+    const nextProp = this.proposeLearnedSkill({
+      name,
+      description: patch.description ?? parsed?.description ?? `Learned skill: ${name}`,
+      instructions: patch.instructions ?? bodyMatch?.[1]?.trim() ?? currentRaw,
+      evidenceSummary: meta.evidence,
+      sourceTask: meta.sourceTask,
+      scope: meta.scope,
+      applicableTools: meta.applicableTools,
+      requiredPermissions: meta.requiredPermissions,
+    });
+    return nextProp.review;
+  }
+
+  public rejectLearnedSkill(name: string, _reason = 'Rejected during review'): boolean {
+    if (!SAFE_SKILL_NAME.test(name)) return false;
+    const dir = path.join(this.workspaceDir, '.shellgpt', 'skills-pending', name);
+    if (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) return false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return true;
+  }
+
+  public approveLearnedSkill(name: string): SkillDefinition | undefined {
+    if (!SAFE_SKILL_NAME.test(name)) return undefined;
+    const pendingFile = path.join(this.workspaceDir, '.shellgpt', 'skills-pending', name, 'SKILL.md');
+    if (!fs.existsSync(pendingFile) || fs.lstatSync(pendingFile).isSymbolicLink()) return undefined;
+    const parsed = this.parseSkillFile(pendingFile, 'workspace');
+    if (!parsed) return undefined;
+    const raw = this.safeReadSkillFile(pendingFile);
+    const bodyMatch = /^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]*)$/.exec(raw);
+    const meta = this.readReviewMetadata(name);
+    const def = this.installLocalSkill({
+      name,
+      description: parsed.description,
+      instructions: bodyMatch?.[1]?.trim() || raw,
+    });
+    if (meta) {
+      meta.status = 'ENABLED';
+      meta.approvedPath = def.filePath;
+      meta.updatedAt = new Date().toISOString();
+      this.writeNoFollowFile(path.join(path.dirname(def.filePath), 'review.json'), JSON.stringify(meta, null, 2));
+    }
+    fs.rmSync(path.dirname(pendingFile), { recursive: true, force: true });
+    return def;
+  }
+
+  public disableLearnedSkill(name: string): boolean {
+    return this.setSkillEnabled(name, false);
+  }
+
+  public deleteLearnedSkill(name: string): boolean {
+    if (!SAFE_SKILL_NAME.test(name)) return false;
+    const skill = this.skills.get(name);
+    if (skill && skill.namespace === 'bundled') {
+      throw new Error(`Cannot delete bundled skill "${name}".`);
+    }
+    const targetDir = path.join(this.workspaceDir, '.shellgpt', 'skills', name);
+    let removed = false;
+    if (fs.existsSync(targetDir) && !fs.lstatSync(targetDir).isSymbolicLink()) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      removed = true;
+    }
+    if (this.rejectLearnedSkill(name, 'Deleted')) {
+      removed = true;
+    }
+    this.skills.delete(name);
+    return removed;
   }
 }

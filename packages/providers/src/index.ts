@@ -1,10 +1,25 @@
 import { streamOpenAI, openAIHistory } from './openai-stream.ts';
 import {
+  streamAnthropic,
+  streamGemini,
+  streamOpenAIResponses,
+  type ProtocolPluginHandler,
+} from './multi-stream.ts';
+export type { ProtocolPluginHandler } from './multi-stream.ts';
+import {
   ModelRouter,
   type ModelCandidate,
   type RoutingRequest,
   type RoutingExplanation,
+  type RouteOutcomeRecord,
+  type CandidateHealthStats,
 } from '../../router/src/index.ts';
+import {
+  ModelRegistry,
+  type DiscoveredModelMetadata,
+  type ModelCatalogEntry,
+} from './model-registry.ts';
+export * from './model-registry.ts';
 import * as crypto from 'node:crypto';
 import {
   type ProviderProfile,
@@ -28,12 +43,20 @@ export interface ToolCallRequest {
   arguments: Record<string, unknown>;
 }
 
+export interface MessageAttachment {
+  type: 'image_url' | 'image_base64';
+  url?: string;
+  mimeType?: string;
+  data?: string;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   name?: string;
   toolCallId?: string;
   toolCalls?: ToolCallRequest[];
+  attachments?: MessageAttachment[];
 }
 
 export interface GenerateRequest {
@@ -89,7 +112,8 @@ export interface ModelProvider {
   initialize(): Promise<void>;
   getCapabilities(): ProviderCapabilityFlags;
   authenticate(credentialProfileId?: string): Promise<{ authenticated: boolean; detail: string; profileId?: string }>;
-  listModels(): Promise<string[]>;
+  listModels(options?: { refresh?: boolean }): Promise<string[]>;
+  listModelMetadata?(): Promise<DiscoveredModelMetadata[]>;
   validateModel(model: string): Promise<boolean>;
   generate(request: GenerateRequest): Promise<GenerateResponse>;
   stream(
@@ -132,20 +156,57 @@ export class UniversalHttpProvider implements ModelProvider {
   public readonly profile: ProviderProfile;
   private readonly secrets?: SecretStore;
   private readonly credentialProfiles: CredentialProfile[] = [];
+  private readonly defaultCredentialProfileId?: string;
+  private readonly resolveProtocolHandler?: (key: string) => ProtocolPluginHandler | undefined;
   private readonly activeControllers = new Map<string, AbortController>();
   private totalSpendUsd = 0;
+  private cachedModels?: { atMs: number; models: DiscoveredModelMetadata[]; listingUnsupported?: boolean };
 
   constructor(
     profile: ProviderProfile,
     secrets?: SecretStore,
     credentialProfiles: CredentialProfile[] = [],
+    defaultCredentialProfileId?: string,
+    resolveProtocolHandler?: (key: string) => ProtocolPluginHandler | undefined,
   ) {
     this.id = profile.id;
     this.profile = profile;
     this.secrets = secrets;
+    this.defaultCredentialProfileId = defaultCredentialProfileId;
+    this.resolveProtocolHandler = resolveProtocolHandler;
     this.credentialProfiles = credentialProfiles
       .filter((c) => c.providerId === profile.id)
       .sort((a, b) => a.priority - b.priority);
+  }
+
+  private getCustomProtocolHandler(resolvedFormat: ApiFormat): ProtocolPluginHandler | undefined {
+    return (
+      this.resolveProtocolHandler?.(this.profile.type) ||
+      this.resolveProtocolHandler?.(resolvedFormat) ||
+      this.resolveProtocolHandler?.(this.id)
+    );
+  }
+
+  private finalizeUsageAndSpend(
+    inTok: number | undefined,
+    outTok: number | undefined,
+    totalTok: number | undefined,
+    request: GenerateRequest,
+    text: string,
+    credProfile?: CredentialProfile,
+  ): GenerateResponse['usage'] {
+    const usage: GenerateResponse['usage'] =
+      typeof inTok === 'number'
+        ? {
+            inputTokens: inTok,
+            outputTokens: outTok ?? 0,
+            totalTokens: totalTok ?? inTok + (outTok ?? 0),
+            measurementType: 'measured',
+            estimatedCostUsd: this.computeCostUsd(totalTok ?? inTok + (outTok ?? 0)),
+          }
+        : this.estimateUsage(request, text);
+    this.recordSpend(usage.estimatedCostUsd, credProfile);
+    return usage;
   }
 
   public async initialize(): Promise<void> {
@@ -173,33 +234,51 @@ export class UniversalHttpProvider implements ModelProvider {
     return [...this.credentialProfiles];
   }
 
+  private isCredentialExpired(c: CredentialProfile): boolean {
+    if (!c.expiresAt) return false;
+    const ms = Date.parse(c.expiresAt);
+    return Number.isFinite(ms) && ms <= Date.now();
+  }
+
   private resolveCredential(requestedProfileId?: string): {
     key?: string;
     profile?: CredentialProfile;
     error?: string;
   } {
-    const targetId = requestedProfileId || this.profile.activeCredentialProfileId;
+    const matchedGlobal =
+      this.defaultCredentialProfileId &&
+      this.credentialProfiles.some((c) => c.id === this.defaultCredentialProfileId)
+        ? this.defaultCredentialProfileId
+        : undefined;
+    const targetId =
+      requestedProfileId || this.profile.activeCredentialProfileId || matchedGlobal;
     if (this.credentialProfiles.length > 0) {
       if (targetId) {
         const chosen = this.credentialProfiles.find((c) => c.id === targetId);
         if (!chosen) return { error: `Credential profile "${targetId}" is not registered for "${this.id}".` };
         if (chosen.revoked || !chosen.enabled) return { profile: chosen, error: `Credential profile "${chosen.id}" is revoked or disabled.` };
+        if (this.isCredentialExpired(chosen)) return { profile: chosen, error: `Credential profile "${chosen.id}" has expired.` };
         if (chosen.budgetLimitUsd !== undefined && chosen.spentUsd >= chosen.budgetLimitUsd) {
-          return { profile: chosen, error: `Credential profile "${chosen.id}" reached its budget limit ($${chosen.budgetLimitUsd}).` };
+          if (!chosen.allowFailover) {
+            return { profile: chosen, error: `Credential profile "${chosen.id}" reached its budget limit ($${chosen.budgetLimitUsd}).` };
+          }
+        } else {
+          const key = this.secrets?.getSecret(chosen.secretRef) || process.env[chosen.secretRef];
+          if (key) return { key, profile: chosen };
+          if (!chosen.allowFailover) {
+            return { profile: chosen, error: `Missing credential secret "${chosen.secretRef}" for profile "${chosen.id}".` };
+          }
         }
-        const key = this.secrets?.getSecret(chosen.secretRef) || process.env[chosen.secretRef];
-        return key
-          ? { key, profile: chosen }
-          : { profile: chosen, error: `Missing credential secret "${chosen.secretRef}" for profile "${chosen.id}".` };
       }
 
       for (const candidate of this.credentialProfiles) {
         if (candidate.revoked || !candidate.enabled) continue;
+        if (this.isCredentialExpired(candidate)) continue;
         if (candidate.budgetLimitUsd !== undefined && candidate.spentUsd >= candidate.budgetLimitUsd) continue;
         const key = this.secrets?.getSecret(candidate.secretRef) || process.env[candidate.secretRef];
         if (key) return { key, profile: candidate };
       }
-      return { error: `No active, non-revoked, within-budget credential profile found for "${this.id}".` };
+      return { error: `No active, non-revoked, non-expired, within-budget credential profile found for "${this.id}".` };
     }
 
     if (this.profile.type === 'asemprotic') {
@@ -278,7 +357,22 @@ export class UniversalHttpProvider implements ModelProvider {
     };
   }
 
-  public async listModels(): Promise<string[]> {
+  public async listModels(options: { refresh?: boolean } = {}): Promise<string[]> {
+    const meta = await this.listModelMetadata(options);
+    return meta.map((m) => m.modelId);
+  }
+
+  public async listModelMetadata(
+    options: { refresh?: boolean } = {},
+  ): Promise<DiscoveredModelMetadata[]> {
+    if (
+      !options.refresh &&
+      this.cachedModels &&
+      Date.now() - this.cachedModels.atMs < 15_000
+    ) {
+      return this.cachedModels.models;
+    }
+
     const resolved = this.resolveEffectiveFormat();
     if (!resolved.valid || !resolved.baseUrl) return [];
     const auth = await this.authenticate();
@@ -293,24 +387,61 @@ export class UniversalHttpProvider implements ModelProvider {
           signal: controller.signal,
         });
         if (!res.ok) return [];
-        const data = (await res.json()) as { models?: Array<{ name: string }> };
-        return (data.models || []).map((m) => m.name);
+        const data = (await res.json()) as {
+          models?: Array<{ name: string; details?: { parameter_size?: string } }>;
+        };
+        const out = (data.models || []).map((m) => ({
+          modelId: m.name,
+          displayName: m.details?.parameter_size ? `${m.name} (${m.details.parameter_size})` : m.name,
+        }));
+        this.cachedModels = { atMs: Date.now(), models: out };
+        return out;
       }
 
       if (resolved.format === 'azure-openai') {
-        return this.profile.defaultModel ? [this.profile.defaultModel] : [];
+        const out = this.profile.defaultModel ? [{ modelId: this.profile.defaultModel }] : [];
+        this.cachedModels = { atMs: Date.now(), models: out };
+        return out;
       }
 
-      if (resolved.format === 'openai') {
+      if (resolved.format === 'openai' || resolved.format === 'custom') {
         const headers: Record<string, string> = { ...this.profile.headers };
         if (cred.key) headers.Authorization = `Bearer ${cred.key}`;
         const res = await fetch(`${resolved.baseUrl}/models`, {
           headers,
           signal: controller.signal,
         });
-        if (!res.ok) return [];
-        const data = (await res.json()) as { data?: Array<{ id: string }> };
-        return (data.data || []).map((m) => m.id);
+        if (!res.ok) {
+          if ((res.status === 404 || res.status === 405 || res.status === 501) && (this.profile.type === 'custom' || this.profile.type === 'asemprotic')) {
+            const manual = Array.from(
+              new Set([this.profile.defaultModel, ...(this.profile.manualModels || [])].filter((x): x is string => Boolean(x))),
+            ).map((modelId) => ({ modelId }));
+            this.cachedModels = { atMs: Date.now(), models: manual, listingUnsupported: true };
+            return manual;
+          }
+          return [];
+        }
+        const data = (await res.json()) as {
+          data?: Array<{
+            id: string;
+            name?: string;
+            context_length?: number;
+            pricing?: { prompt?: string; completion?: string };
+          }>;
+        };
+        const out: DiscoveredModelMetadata[] = (data.data || []).map((m) => {
+          const promptUsd = m.pricing?.prompt ? Number(m.pricing.prompt) * 1_000_000 : undefined;
+          const hasPricing = promptUsd !== undefined && Number.isFinite(promptUsd);
+          return {
+            modelId: m.id,
+            displayName: m.name || m.id,
+            contextCapacity: typeof m.context_length === 'number' ? m.context_length : undefined,
+            costPerMillion: hasPricing ? Number(promptUsd.toFixed(4)) : undefined,
+            costMeasurement: hasPricing ? 'discovered' : 'unavailable',
+          };
+        });
+        this.cachedModels = { atMs: Date.now(), models: out };
+        return out;
       }
 
       if (resolved.format === 'anthropic' || resolved.format === 'gemini') {
@@ -320,10 +451,20 @@ export class UniversalHttpProvider implements ModelProvider {
         const url = resolved.format === 'anthropic' ? `${resolved.baseUrl}/v1/models` : `${resolved.baseUrl}/models`;
         const res = await fetch(url, { headers, signal: controller.signal });
         if (!res.ok) return [];
-        const data = (await res.json()) as { data?: Array<{ id: string }>; models?: Array<{ name: string }> };
-        return resolved.format === 'anthropic'
-          ? (data.data ?? []).map((m) => m.id)
-          : (data.models ?? []).map((m) => m.name.replace(/^models\//, ''));
+        const data = (await res.json()) as {
+          data?: Array<{ id: string; display_name?: string }>;
+          models?: Array<{ name: string; displayName?: string; inputTokenLimit?: number }>;
+        };
+        const out: DiscoveredModelMetadata[] =
+          resolved.format === 'anthropic'
+            ? (data.data ?? []).map((m) => ({ modelId: m.id, displayName: m.display_name || m.id }))
+            : (data.models ?? []).map((m) => ({
+                modelId: m.name.replace(/^models\//, ''),
+                displayName: m.displayName || m.name.replace(/^models\//, ''),
+                contextCapacity: m.inputTokenLimit,
+              }));
+        this.cachedModels = { atMs: Date.now(), models: out };
+        return out;
       }
       return [];
     } catch {
@@ -335,7 +476,7 @@ export class UniversalHttpProvider implements ModelProvider {
 
   public async validateModel(model: string): Promise<boolean> {
     if (!model || !model.trim()) return false;
-    const models = await this.listModels();
+    const models = await this.listModels({ refresh: true });
     if (models.length === 0) return false;
     return models.includes(model);
   }
@@ -437,8 +578,19 @@ export class UniversalHttpProvider implements ModelProvider {
         throw new Error(`Provider "${this.id}" requires an explicitly configured or discovered model.`);
       }
 
+      const customHandler = this.getCustomProtocolHandler(resolved.format);
       let response: GenerateResponse;
-      if (resolved.format === 'anthropic') {
+      if (customHandler) {
+        response = await customHandler({
+          baseUrl: resolved.baseUrl,
+          model,
+          request,
+          signal: controller.signal,
+          apiKey: cred.key,
+        });
+        response.credentialProfileId = cred.profile?.id;
+        this.recordSpend(response.usage.estimatedCostUsd, cred.profile);
+      } else if (resolved.format === 'anthropic') {
         response = await this.generateAnthropic(
           resolved.baseUrl,
           model,
@@ -474,6 +626,15 @@ export class UniversalHttpProvider implements ModelProvider {
           cred.key,
           cred.profile,
           true,
+        );
+      } else if (resolved.format === 'openai' && this.profile.useResponsesApi) {
+        response = await this.generateOpenAIResponses(
+          resolved.baseUrl,
+          model,
+          request,
+          controller.signal,
+          cred.key,
+          cred.profile,
         );
       } else {
         response = await this.generateOpenAI(
@@ -603,7 +764,77 @@ export class UniversalHttpProvider implements ModelProvider {
     };
   }
 
-  private async generateAnthropic(
+  private buildOpenAIResponsesPayload(
+    baseUrl: string,
+    model: string,
+    request: GenerateRequest,
+    apiKey?: string,
+  ): { endpoint: string; headers: Record<string, string>; body: Record<string, unknown> } {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...this.profile.headers,
+    };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const systemInstr = request.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n\n');
+
+    const inputItems: Array<Record<string, unknown>> = [];
+    for (const m of request.messages.filter((msg) => msg.role !== 'system')) {
+      if (m.role === 'tool') {
+        inputItems.push({
+          type: 'function_call_output',
+          call_id: m.toolCallId || 'unknown',
+          output: m.content,
+        });
+      } else {
+        const content: Array<Record<string, unknown>> = [];
+        if (m.content) content.push({ type: 'input_text', text: m.content });
+        for (const att of m.attachments || []) {
+          const url =
+            att.type === 'image_url' && att.url
+              ? att.url
+              : `data:${att.mimeType || 'image/png'};base64,${att.data || ''}`;
+          content.push({ type: 'input_image', image_url: url });
+        }
+        inputItems.push({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: content.length === 1 && m.content ? m.content : content,
+        });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model,
+      input: inputItems,
+      max_output_tokens: request.maxTokens ?? this.profile.maxOutputTokens,
+      temperature: request.temperature ?? this.profile.temperature,
+    };
+    if (systemInstr) body.instructions = systemInstr;
+    if (request.tools?.length) {
+      body.tools = request.tools.map((t) => ({
+        type: 'function',
+        name: t.name,
+        description: t.description,
+        parameters: t.inputSchema,
+      }));
+    }
+    if (request.responseFormat) {
+      body.text = {
+        format:
+          request.responseFormat.type === 'json_schema' && request.responseFormat.schema
+            ? { type: 'json_schema', name: 'output', schema: request.responseFormat.schema }
+            : { type: 'json_object' },
+      };
+    }
+
+    const endpoint = baseUrl.endsWith('/responses') ? baseUrl : `${baseUrl}/responses`;
+    return { endpoint, headers, body };
+  }
+
+  private async generateOpenAIResponses(
     baseUrl: string,
     model: string,
     request: GenerateRequest,
@@ -611,6 +842,91 @@ export class UniversalHttpProvider implements ModelProvider {
     apiKey?: string,
     credProfile?: CredentialProfile,
   ): Promise<GenerateResponse> {
+    const { endpoint, headers, body } = this.buildOpenAIResponsesPayload(baseUrl, model, request, apiKey);
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`HTTP ${res.status} from ${this.id}: ${errText.slice(0, 300)}`);
+    }
+
+    const data = (await res.json()) as {
+      id?: string;
+      output_text?: string;
+      output?: Array<{
+        type?: string;
+        content?: Array<{ type?: string; text?: string }>;
+        call_id?: string;
+        name?: string;
+        arguments?: string;
+      }>;
+      usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+    };
+
+    const textParts: string[] = [];
+    if (typeof data.output_text === 'string' && data.output_text) {
+      textParts.push(data.output_text);
+    }
+    const toolCalls: ToolCallRequest[] = [];
+    for (const item of data.output || []) {
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (c.text && !data.output_text) textParts.push(c.text);
+        }
+      } else if (item.type === 'function_call' && item.name) {
+        let parsedArgs: Record<string, unknown> = {};
+        try {
+          parsedArgs = item.arguments ? JSON.parse(item.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+        toolCalls.push({
+          id: item.call_id || `call_${crypto.randomUUID().slice(0, 8)}`,
+          name: item.name,
+          arguments: parsedArgs,
+        });
+      }
+    }
+
+    const text = textParts.join('\n');
+    const inTok = data.usage?.input_tokens;
+    const outTok = data.usage?.output_tokens ?? 0;
+    const totalTok = typeof inTok === 'number' ? (data.usage?.total_tokens ?? inTok + outTok) : 0;
+    const usage: GenerateResponse['usage'] =
+      typeof inTok === 'number'
+        ? {
+            inputTokens: inTok,
+            outputTokens: outTok,
+            totalTokens: totalTok,
+            measurementType: 'measured',
+            estimatedCostUsd: this.computeCostUsd(totalTok),
+          }
+        : this.estimateUsage(request, text);
+
+    this.recordSpend(usage.estimatedCostUsd, credProfile);
+
+    return {
+      id: data.id || `resp_${crypto.randomUUID().slice(0, 8)}`,
+      providerId: this.id,
+      credentialProfileId: credProfile?.id,
+      model,
+      text,
+      toolCalls,
+      finishReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+      usage,
+    };
+  }
+
+  private buildAnthropicPayload(
+    baseUrl: string,
+    model: string,
+    request: GenerateRequest,
+    apiKey?: string,
+  ): { endpoint: string; headers: Record<string, string>; body: Record<string, unknown> } {
     const systemMsgs = request.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
@@ -639,6 +955,24 @@ export class UniversalHttpProvider implements ModelProvider {
             ],
           };
         }
+        const attBlocks = (m.attachments || []).map((att) =>
+          att.type === 'image_base64'
+            ? {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: att.mimeType || 'image/png',
+                  data: att.data || '',
+                },
+              }
+            : { type: 'image', source: { type: 'url', url: att.url || '' } },
+        );
+        if (attBlocks.length > 0) {
+          return {
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...attBlocks],
+          };
+        }
         return {
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: m.content,
@@ -663,14 +997,31 @@ export class UniversalHttpProvider implements ModelProvider {
       ? baseUrl
       : `${baseUrl}/v1/messages`;
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
+    return {
+      endpoint,
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': apiKey || '',
         'anthropic-version': '2023-06-01',
         ...this.profile.headers,
       },
+      body,
+    };
+  }
+
+  private async generateAnthropic(
+    baseUrl: string,
+    model: string,
+    request: GenerateRequest,
+    signal: AbortSignal,
+    apiKey?: string,
+    credProfile?: CredentialProfile,
+  ): Promise<GenerateResponse> {
+    const { endpoint, headers, body } = this.buildAnthropicPayload(baseUrl, model, request, apiKey);
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -735,14 +1086,13 @@ export class UniversalHttpProvider implements ModelProvider {
     };
   }
 
-  private async generateGemini(
+  private buildGeminiPayload(
     baseUrl: string,
     model: string,
     request: GenerateRequest,
-    signal: AbortSignal,
+    stream: boolean,
     apiKey?: string,
-    credProfile?: CredentialProfile,
-  ): Promise<GenerateResponse> {
+  ): { endpoint: string; headers: Record<string, string>; body: Record<string, unknown> } {
     const systemText = request.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
@@ -764,9 +1114,22 @@ export class UniversalHttpProvider implements ModelProvider {
             ],
           };
         }
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) parts.push({ text: m.content });
+        for (const att of m.attachments || []) {
+          if (att.type === 'image_base64' && att.data) {
+            parts.push({
+              inlineData: { mimeType: att.mimeType || 'image/png', data: att.data },
+            });
+          } else if (att.url) {
+            parts.push({
+              fileData: { mimeType: att.mimeType || 'image/png', fileUri: att.url },
+            });
+          }
+        }
         return {
           role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
+          parts: parts.length > 0 ? parts : [{ text: m.content }],
         };
       });
 
@@ -795,7 +1158,22 @@ export class UniversalHttpProvider implements ModelProvider {
     }
 
     // Pass credentials via header rather than URL query strings to prevent log/proxy leakage.
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const endpoint = stream
+      ? `${baseUrl}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
+      : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+
+    return { endpoint, headers, body };
+  }
+
+  private async generateGemini(
+    baseUrl: string,
+    model: string,
+    request: GenerateRequest,
+    signal: AbortSignal,
+    apiKey?: string,
+    credProfile?: CredentialProfile,
+  ): Promise<GenerateResponse> {
+    const { endpoint, headers, body } = this.buildGeminiPayload(baseUrl, model, request, false, apiKey);
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -878,10 +1256,16 @@ export class UniversalHttpProvider implements ModelProvider {
       body: JSON.stringify({
         model,
         stream: false,
-        messages: request.messages.map((m) => ({
-          role: m.role === 'tool' ? 'user' : m.role,
-          content: m.content,
-        })),
+        messages: request.messages.map((m) => {
+          const images = (m.attachments || [])
+            .filter((a) => a.type === 'image_base64' && a.data)
+            .map((a) => a.data!);
+          return {
+            role: m.role === 'tool' ? 'user' : m.role,
+            content: m.content,
+            ...(images.length > 0 ? { images } : {}),
+          };
+        }),
       }),
       signal,
     });
@@ -939,15 +1323,27 @@ export class UniversalHttpProvider implements ModelProvider {
   ): Promise<GenerateResponse> {
     request.signal?.throwIfAborted();
     const resolved = this.resolveEffectiveFormat();
-    if (resolved.valid && resolved.baseUrl && resolved.format === 'openai' && this.profile.streaming) {
+    const customHandler = resolved.valid ? this.getCustomProtocolHandler(resolved.format) : undefined;
+    const supportsNativeSse =
+      Boolean(customHandler) ||
+      resolved.format === 'openai' ||
+      resolved.format === 'anthropic' ||
+      resolved.format === 'gemini';
+
+    if (resolved.valid && resolved.baseUrl && this.profile.streaming && supportsNativeSse) {
       const auth = await this.authenticate(request.credentialProfileId);
       if (!auth.authenticated) throw new Error(auth.detail);
       const cred = this.resolveCredential(request.credentialProfileId);
-      const model = request.model ?? this.profile.defaultModel;
+      const model =
+        request.model ??
+        (this.profile.type === 'asemprotic'
+          ? process.env.ASEMPROTIC_MODEL || this.profile.defaultModel
+          : this.profile.defaultModel);
       if (!model) throw new Error('Streaming requires a configured or discovered model.');
       if (this.profile.budgetLimitUsd !== undefined && this.totalSpendUsd >= this.profile.budgetLimitUsd) {
         throw new Error('Provider budget exhausted.');
       }
+
       const controller = new AbortController();
       const requestId = request.requestId ?? crypto.randomUUID();
       this.activeControllers.set(requestId, controller);
@@ -958,7 +1354,120 @@ export class UniversalHttpProvider implements ModelProvider {
       }
       request.signal?.addEventListener('abort', abort, { once: true });
       const timer = setTimeout(abort, this.profile.timeoutMs);
+
       try {
+        if (customHandler) {
+          const res = await customHandler({
+            baseUrl: resolved.baseUrl,
+            model,
+            request,
+            signal: controller.signal,
+            apiKey: cred.key,
+            onChunk,
+          });
+          res.credentialProfileId = cred.profile?.id;
+          this.recordSpend(res.usage.estimatedCostUsd, cred.profile);
+          return res;
+        }
+
+        if (resolved.format === 'anthropic') {
+          const { endpoint, headers, body } = this.buildAnthropicPayload(resolved.baseUrl, model, request, cred.key);
+          const streamed = await streamAnthropic({
+            endpoint,
+            headers,
+            body,
+            providerId: this.id,
+            model,
+            signal: controller.signal,
+            onChunk,
+          });
+          const usage = this.finalizeUsageAndSpend(
+            streamed.inputTokens,
+            streamed.outputTokens,
+            undefined,
+            request,
+            streamed.text,
+            cred.profile,
+          );
+          return {
+            id: streamed.id,
+            providerId: this.id,
+            credentialProfileId: cred.profile?.id,
+            model,
+            text: streamed.text,
+            toolCalls: streamed.toolCalls,
+            finishReason: streamed.toolCalls.length > 0 ? 'tool_calls' : 'stop',
+            usage,
+          };
+        }
+
+        if (resolved.format === 'gemini') {
+          const { endpoint, headers, body } = this.buildGeminiPayload(resolved.baseUrl, model, request, true, cred.key);
+          const streamed = await streamGemini({
+            endpoint,
+            headers,
+            body,
+            providerId: this.id,
+            model,
+            signal: controller.signal,
+            onChunk,
+          });
+          const usage = this.finalizeUsageAndSpend(
+            streamed.inputTokens,
+            streamed.outputTokens,
+            undefined,
+            request,
+            streamed.text,
+            cred.profile,
+          );
+          return {
+            id: streamed.id,
+            providerId: this.id,
+            credentialProfileId: cred.profile?.id,
+            model,
+            text: streamed.text,
+            toolCalls: streamed.toolCalls,
+            finishReason: streamed.toolCalls.length > 0 ? 'tool_calls' : 'stop',
+            usage,
+          };
+        }
+
+        if (this.profile.useResponsesApi) {
+          const { endpoint, headers, body } = this.buildOpenAIResponsesPayload(
+            resolved.baseUrl,
+            model,
+            request,
+            cred.key,
+          );
+          const streamed = await streamOpenAIResponses({
+            endpoint,
+            headers,
+            body,
+            providerId: this.id,
+            model,
+            signal: controller.signal,
+            onChunk,
+          });
+          const usage = this.finalizeUsageAndSpend(
+            streamed.inputTokens,
+            streamed.outputTokens,
+            streamed.totalTokens,
+            request,
+            streamed.text,
+            cred.profile,
+          );
+          return {
+            id: streamed.id,
+            providerId: this.id,
+            credentialProfileId: cred.profile?.id,
+            model,
+            text: streamed.text,
+            toolCalls: streamed.toolCalls,
+            finishReason: streamed.toolCalls.length > 0 ? 'tool_calls' : 'stop',
+            usage,
+          };
+        }
+
         const res = await streamOpenAI({
           url: resolved.baseUrl.endsWith('/chat/completions')
             ? resolved.baseUrl
@@ -1019,7 +1528,7 @@ export class UniversalHttpProvider implements ModelProvider {
     }
 
     const isLocal = ['ollama', 'lmstudio', 'llamacpp', 'vllm'].includes(this.profile.type);
-    const models = await this.listModels();
+    const models = await this.listModels({ refresh: true });
     const healthy = models.length > 0;
     return {
       providerId: this.id,
@@ -1044,25 +1553,94 @@ export class UniversalHttpProvider implements ModelProvider {
 
 export class ProviderGateway {
   private readonly providers = new Map<string, ModelProvider>();
+  private readonly managedProviderIds = new Set<string>();
   private readonly secrets?: SecretStore;
-  private readonly credentialProfiles: CredentialProfile[] = [];
+  private credentialProfiles: CredentialProfile[] = [];
+  private activeCredentialProfileId?: string;
+  private readonly protocolHandlers = new Map<string, ProtocolPluginHandler>();
+  public readonly router: ModelRouter = new ModelRouter();
+  public readonly registry: ModelRegistry;
 
   constructor(
     profiles: Record<string, ProviderProfile>,
     secrets?: SecretStore,
     credentialProfiles: Record<string, CredentialProfile> = {},
+    activeCredentialProfileId?: string,
   ) {
     this.secrets = secrets;
+    this.syncProfiles(profiles, credentialProfiles, activeCredentialProfileId);
+    this.registry = new ModelRegistry(() => this.listProviders());
+  }
+
+  public syncProfiles(
+    profiles: Record<string, ProviderProfile>,
+    credentialProfiles: Record<string, CredentialProfile> = {},
+    activeCredentialProfileId?: string,
+  ): void {
     this.credentialProfiles = Object.values(credentialProfiles);
+    this.activeCredentialProfileId = activeCredentialProfileId;
+    for (const id of Array.from(this.managedProviderIds)) {
+      if (!profiles[id]) {
+        this.providers.delete(id);
+        this.managedProviderIds.delete(id);
+      }
+    }
     for (const profile of Object.values(profiles)) {
-      this.registerProvider(
+      const existing = this.providers.get(profile.id);
+      // Preserve caller-injected mock providers unless previously created as managed HTTP providers.
+      if (existing && !this.managedProviderIds.has(profile.id)) continue;
+      this.providers.set(
+        profile.id,
         new UniversalHttpProvider(
           profile,
-          secrets,
+          this.secrets,
           this.credentialProfiles.filter((c) => c.providerId === profile.id),
+          this.activeCredentialProfileId,
+          (key) => this.protocolHandlers.get(key),
         ),
       );
+      this.managedProviderIds.add(profile.id);
     }
+  }
+
+  public registerProtocolHandler(protocolKey: string, handler: ProtocolPluginHandler): void {
+    this.protocolHandlers.set(protocolKey, handler);
+  }
+
+  public getProtocolHandler(protocolKey: string): ProtocolPluginHandler | undefined {
+    return this.protocolHandlers.get(protocolKey);
+  }
+
+  public recordRequestOutcome(outcome: {
+    providerId: string;
+    model: string;
+    strategy?: RoutingRequest['strategy'];
+    taskType?: string;
+    success: boolean;
+    verified?: boolean;
+    verificationSource?: string;
+    latencyMs: number;
+    statusCode?: number;
+    retryAfterMs?: number;
+    error?: string;
+  }): void {
+    this.router.recordOutcome(outcome);
+  }
+
+  public getRouteHistory(limit = 50): RouteOutcomeRecord[] {
+    return this.router.getRouteHistory(limit);
+  }
+
+  public getCandidateHealth(): CandidateHealthStats[] {
+    return this.router.getCandidateHealth();
+  }
+
+  public getRoutingStats(): CandidateHealthStats[] {
+    return this.router.getRoutingStats();
+  }
+
+  public resetRoutingLearning(): void {
+    this.router.resetLearning();
   }
 
   public registerProvider(provider: ModelProvider): void {
@@ -1148,6 +1726,26 @@ export class ProviderGateway {
       if (health.capabilities.images && !capsList.includes('images')) capsList.push('images');
       if (health.capabilities.reasoningControls && !capsList.includes('reasoning')) capsList.push('reasoning');
 
+      const providerCreds = this.credentialProfiles.filter((c) => c.providerId === provider.id);
+      const activeCred = health.activeCredentialProfileId
+        ? providerCreds.find((c) => c.id === health.activeCredentialProfileId)
+        : providerCreds[0];
+      const credExpired = Boolean(
+        activeCred?.expiresAt &&
+          Number.isFinite(Date.parse(activeCred.expiresAt)) &&
+          Date.parse(activeCred.expiresAt) <= Date.now(),
+      );
+      const credRevoked = Boolean(
+        providerCreds.length > 0 &&
+          providerCreds.every((c) => c.revoked || !c.enabled),
+      ) || Boolean(activeCred?.revoked);
+      const credBudgetExhausted = Boolean(
+        providerCreds.length > 0 &&
+          providerCreds.every(
+            (c) => c.budgetLimitUsd !== undefined && c.spentUsd >= c.budgetLimitUsd,
+          ),
+      );
+
       for (const model of models) {
         candidates.push({
           providerId: provider.id,
@@ -1157,9 +1755,13 @@ export class ProviderGateway {
           healthy: health.healthy,
           authenticated: health.authenticated,
           authorized,
-          revoked: false,
-          budgetExhausted: false,
+          revoked: credRevoked,
+          expired: credExpired,
+          budgetExhausted: credBudgetExhausted,
           dataSharingAllowed: profile.dataSharingAllowed ?? true,
+          allowedDataClassifications: local
+            ? ['public', 'internal', 'confidential', 'restricted']
+            : (profile.allowedDataClassifications ?? ['public', 'internal', 'confidential']),
           enforcesExecutionRestrictions: true,
           local,
           priority: priorityOrder.includes(provider.id)
@@ -1169,7 +1771,9 @@ export class ProviderGateway {
           taskTypes: taskModel === model && taskType ? [taskType] : [],
           contextTokens: health.capabilities.contextLimit ?? profile.contextBudget,
           costPerMillion: profile.costPerMillion,
+          costMeasurement: profile.costPerMillion !== undefined ? 'configured' : 'unavailable',
           latencyMs: health.latencyMs,
+          latencyMeasurement: health.latencyMs !== undefined ? 'probe' : 'unavailable',
           healthScore: health.healthy ? 100 : 0,
         });
       }
@@ -1186,7 +1790,7 @@ export class ProviderGateway {
     } = {},
   ): Promise<{ provider: ModelProvider; health: ProviderHealthStatus; model: string } | undefined> {
     const { candidates, healthById } = await this.buildRoutingCandidates(priorityOrder, request);
-    const selected = new ModelRouter().select(candidates, request).selected;
+    const selected = this.router.select(candidates, request).selected;
     if (!selected) return undefined;
     return {
       provider: this.providers.get(selected.providerId)!,
@@ -1203,7 +1807,7 @@ export class ProviderGateway {
     } = {},
   ): Promise<RoutingExplanation> {
     const { candidates } = await this.buildRoutingCandidates(priorityOrder, request);
-    return new ModelRouter().explain(candidates, request);
+    return this.router.explain(candidates, request);
   }
 
   public async findHealthyCustomProvider(priorityOrder: string[]) {

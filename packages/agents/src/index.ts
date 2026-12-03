@@ -1,4 +1,9 @@
-import { ClaudeConfigCompatibilityEngine, safeRead, type CompatibilityMode } from '../../claude-compat/src/index.ts';
+import {
+  ClaudeConfigCompatibilityEngine,
+  parseMarkdown,
+  safeRead,
+  type CompatibilityMode,
+} from '../../claude-compat/src/index.ts';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
@@ -6,6 +11,9 @@ import * as os from 'node:os';
 import { sanitizeUntrustedContent } from '@shellgpt/permissions';
 import type { PermissionMode } from '@shellgpt/config';
 import type { CodingToolkit } from '@shellgpt/tools';
+export * from './runtime-registry.ts';
+export * from './setup-manager.ts';
+export * from './team-engine.ts';
 
 /**
  * Standardized SAOE (ShellGPT Agent Orchestration Engine) Event Types (Phase 3).
@@ -31,14 +39,17 @@ export type AgentEventType =
 export type TaskState =
   | 'CREATED'
   | 'QUEUED'
+  | 'READY'
   | 'RUNNING'
   | 'VERIFYING'
   | 'COMPLETED'
   | 'WAITING_FOR_PERMISSION'
+  | 'WAITING_FOR_APPROVAL'
   | 'BLOCKED'
   | 'FAILED'
   | 'CANCELLED'
-  | 'RECOVERING';
+  | 'RECOVERING'
+  | 'RECONCILIATION_REQUIRED';
 
 export interface TaskArtifact {
   id: string;
@@ -424,12 +435,18 @@ export interface CanonicalTaskEnvelope {
   read_only?: boolean;
   dependencies?: string[];
   depth?: number;
+  priority?: number;
+  retry_budget?: number;
+  cost_budget_usd?: number;
+  timeout_ms?: number;
 }
 
 export interface TaskExecutionOutcome {
   task_id: string;
   parent_id?: string;
+  calling_runtime?: string;
   assigned_to: string;
+  assigned_runtime?: string;
   role?: WorkerRoleName;
   status: 'completed' | 'failed' | 'cancelled';
   execution_status?: 'completed' | 'failed' | 'cancelled';
@@ -437,10 +454,14 @@ export interface TaskExecutionOutcome {
   files_modified: string[];
   files_changed?: string[];
   artifacts?: TaskArtifact[];
+  tool_events?: Array<{ name: string; args: Record<string, unknown>; output?: string }>;
   test_results?: Array<{ command: string; passed: boolean; exitCode: number | null; output: string }>;
   commands_executed?: string[];
   unresolved_issues?: string[];
   session_reference?: string;
+  execution_session?: string;
+  allowed_permissions?: PermissionMode;
+  workspace?: string;
   verified_evidence?: string;
   validation_passed: boolean;
   validation_outputs: Array<{ command: string; exitCode: number | null; output: string }>;
@@ -469,7 +490,7 @@ export type WorkerRoleName =
 export interface WorkerRoleDefinition {
   role: WorkerRoleName;
   description: string;
-  preferredAgent: 'antigravity' | 'codex' | 'custom-llm' | 'local';
+  preferredAgent: 'antigravity' | 'codex' | 'hermes' | 'custom-llm' | 'local';
   readOnlyDefault: boolean;
   specializations: string[];
   systemDirective: string;
@@ -657,6 +678,10 @@ export class InstructionBridge {
     this.globalInstructions = text;
   }
 
+  public setCompatibilityMode(mode: CompatibilityMode): void {
+    this.compatibilityMode = mode;
+  }
+
   private readRuleFile(relPath: string): { content: string; truncated: boolean; fullPath: string } | undefined {
     const fullPath = path.resolve(this.workspaceDir, relPath);
     if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
@@ -676,7 +701,79 @@ export class InstructionBridge {
     };
   }
 
-  public resolvePolicy(taskOverride?: string): ResolvedInstructionPolicy {
+  private matchRuleGlob(relPath: string, pattern: string): boolean {
+    const cleanTarget = relPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    const cleanPat = pattern.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (!cleanPat) return false;
+    if (!cleanPat.includes('*') && !cleanPat.includes('?')) {
+      return cleanTarget === cleanPat || cleanTarget.startsWith(`${cleanPat.replace(/\/+$/, '')}/`);
+    }
+    let out = '^';
+    for (let i = 0; i < cleanPat.length; i++) {
+      const ch = cleanPat[i];
+      if (ch === '*') {
+        if (cleanPat[i + 1] === '*') {
+          if (cleanPat[i + 2] === '/') {
+            out += '(?:.*/)?';
+            i += 2;
+          } else {
+            out += '.*';
+            i += 1;
+          }
+        } else {
+          out += '[^/]*';
+        }
+      } else if (ch === '?') {
+        out += '[^/]';
+      } else if ('\\^$.|+()[]{}'.includes(ch)) {
+        out += `\\${ch}`;
+      } else {
+        out += ch;
+      }
+    }
+    return new RegExp(`${out}$`).test(cleanTarget);
+  }
+
+  private filterPathScopedRule(
+    rawText: string,
+    targetFiles?: string[],
+  ): { include: boolean; content: string } {
+    try {
+      const { metadata, body } = parseMarkdown(rawText);
+      const rawScope = metadata.paths ?? metadata.globs;
+      const patterns = Array.isArray(rawScope)
+        ? rawScope.map((v) => String(v).trim()).filter(Boolean)
+        : typeof rawScope === 'string'
+          ? rawScope.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      if (patterns.length === 0) {
+        return { include: true, content: body.trim() };
+      }
+      // Path-scoped rules remain dormant unless explicit targetFiles match their glob patterns.
+      if (targetFiles === undefined) {
+        return { include: false, content: '' };
+      }
+      const normalizedTargets = targetFiles.map((f) => {
+        const abs = path.isAbsolute(f) ? f : path.resolve(this.workspaceDir, f);
+        const rel = path.relative(this.workspaceDir, abs);
+        return rel.startsWith('..') ? f : rel;
+      });
+      const matched = normalizedTargets.some((tf) =>
+        patterns.some((pat) => this.matchRuleGlob(tf, pat)),
+      );
+      if (!matched) {
+        return { include: false, content: '' };
+      }
+      return {
+        include: true,
+        content: `[Applies to: ${patterns.join(', ')}]\n${body.trim()}`,
+      };
+    } catch {
+      return { include: true, content: rawText.trim() };
+    }
+  }
+
+  public resolvePolicy(taskOverride?: string, targetFiles?: string[]): ResolvedInstructionPolicy {
     const sources: InstructionSourceRecord[] = [];
     const seenPaths = new Set<string>();
 
@@ -698,10 +795,49 @@ export class InstructionBridge {
 
     if (this.compatibilityMode === 'claude-compatible' || this.compatibilityMode === 'hybrid') {
       for (const entry of new ClaudeConfigCompatibilityEngine(this.workspaceDir).inventory({ global: true })) {
-        if (entry.status === 'compatible' && ['instructions', 'rules'].includes(entry.kind)) {
-          if (entry.scope === 'user') sources.push({ source: entry.source, filePath: entry.source, precedence: 6, content: entry.text ?? '', truncated: false });
-          else candidateFiles.push({ label: entry.relativePath, relPath: entry.relativePath, precedence: 4 });
+        const isScopedRuleEntry =
+          targetFiles !== undefined &&
+          entry.kind === 'rules' &&
+          entry.status === 'unsupported' &&
+          Boolean(entry.data && (entry.data.paths !== undefined || entry.data.globs !== undefined)) &&
+          entry.diagnostics.every((d) => d.field === 'paths' || d.field === 'globs');
+        if ((entry.status === 'compatible' || isScopedRuleEntry) && ['instructions', 'rules'].includes(entry.kind)) {
+          if (entry.scope === 'user') {
+            const scoped = entry.kind === 'rules'
+              ? this.filterPathScopedRule(entry.text ?? '', targetFiles)
+              : { include: true, content: entry.text ?? '' };
+            if (scoped.include && scoped.content) {
+              sources.push({ source: entry.source, filePath: entry.source, precedence: 6, content: scoped.content, truncated: false });
+            }
+          } else {
+            candidateFiles.push({ label: entry.relativePath, relPath: entry.relativePath, precedence: 4 });
+          }
         }
+      }
+      // Ancestor CLAUDE.md traversal up to git repository root (never following symlinks)
+      let curDir = path.dirname(this.workspaceDir);
+      while (curDir && curDir !== path.dirname(curDir)) {
+        const hasGit = fs.existsSync(path.join(curDir, '.git'));
+        const ancestorClaude = path.join(curDir, 'CLAUDE.md');
+        if (fs.existsSync(ancestorClaude) && !fs.lstatSync(ancestorClaude).isSymbolicLink()) {
+          try {
+            const raw = safeRead(curDir, 'CLAUDE.md');
+            if (!seenPaths.has(ancestorClaude)) {
+              seenPaths.add(ancestorClaude);
+              sources.push({
+                source: `ancestor:${ancestorClaude}`,
+                filePath: ancestorClaude,
+                precedence: 4,
+                content: raw.slice(0, MAX_RULE_FILE_BYTES).trim(),
+                truncated: Buffer.byteLength(raw, 'utf8') > MAX_RULE_FILE_BYTES,
+              });
+            }
+          } catch {
+            // Ignore unreadable ancestor CLAUDE.md
+          }
+        }
+        if (hasGit) break;
+        curDir = path.dirname(curDir);
       }
     }
     const nativeRules = path.join(this.workspaceDir, '.shellgpt', 'rules');
@@ -735,11 +871,16 @@ export class InstructionBridge {
       const loaded = this.readRuleFile(item.relPath);
       if (!loaded || seenPaths.has(loaded.fullPath)) continue;
       seenPaths.add(loaded.fullPath);
+      const isRule = item.relPath.includes('/rules/') || item.relPath.includes('\\rules\\');
+      const scoped = isRule
+        ? this.filterPathScopedRule(loaded.content, targetFiles)
+        : { include: true, content: loaded.content };
+      if (!scoped.include || !scoped.content) continue;
       sources.push({
         source: item.label,
         precedence: item.precedence,
         filePath: loaded.fullPath,
-        content: loaded.content,
+        content: scoped.content,
         truncated: loaded.truncated,
       });
     }
@@ -756,7 +897,12 @@ export class InstructionBridge {
     const globalRules = path.join(os.homedir(), '.shellgpt', 'rules');
     if (fs.existsSync(globalRules) && !fs.lstatSync(globalRules).isSymbolicLink()) {
       for (const file of fs.readdirSync(globalRules).sort().filter(f => f.endsWith('.md'))) {
-        try { sources.push({ source: path.join(globalRules, file), precedence: 6, content: safeRead(os.homedir(), `.shellgpt/rules/${file}`), truncated: false }); } catch { /* unsafe native rule */ }
+        try {
+          const scoped = this.filterPathScopedRule(safeRead(os.homedir(), `.shellgpt/rules/${file}`), targetFiles);
+          if (scoped.include && scoped.content) {
+            sources.push({ source: path.join(globalRules, file), precedence: 6, content: scoped.content, truncated: false });
+          }
+        } catch { /* unsafe native rule */ }
       }
     }
     sources.sort((a, b) => a.precedence - b.precedence);
@@ -958,6 +1104,11 @@ export class ParallelTaskScheduler {
       isolatedWorktreeDir?: string,
     ) => Promise<TaskExecutionOutcome>,
     signal?: AbortSignal,
+    controls?: {
+      isPaused?: () => boolean;
+      pendingUpdates?: Map<string, { priority?: number; objective?: string; instructions?: string }>;
+      onTaskStateChange?: (taskId: string, state: TaskState, reason: string) => void;
+    },
   ): Promise<{
     outcomes: TaskExecutionOutcome[];
     conflictsDetected: Array<{ taskA: string; taskB: string; conflictingPath: string }>;
@@ -965,9 +1116,19 @@ export class ParallelTaskScheduler {
     const conflictsDetected = this.detectWriteConflicts(tasks);
     const outcomes = new Map<string, TaskExecutionOutcome>();
     const pending = new Map<string, CanonicalTaskEnvelope>(
-      tasks.map((t) => [t.task_id, t]),
+      tasks.map((t) => [t.task_id, { ...t }]),
     );
     const running = new Set<string>();
+    const attemptCounts = new Map<string, number>();
+
+    const applyPendingUpdates = (task: CanonicalTaskEnvelope): void => {
+      const upd = controls?.pendingUpdates?.get(task.task_id);
+      if (!upd) return;
+      if (typeof upd.priority === 'number') task.priority = upd.priority;
+      if (typeof upd.objective === 'string') task.objective = upd.objective;
+      if (typeof upd.instructions === 'string') task.instructions = upd.instructions;
+      controls?.pendingUpdates?.delete(task.task_id);
+    };
 
     const canAcquireLocks = (task: CanonicalTaskEnvelope): boolean => {
       if (task.read_only) return true;
@@ -1027,9 +1188,10 @@ export class ParallelTaskScheduler {
         break;
       }
 
+      const paused = Boolean(controls?.isPaused?.());
       const readyTasks: CanonicalTaskEnvelope[] = [];
       for (const task of pending.values()) {
-        if (running.size + readyTasks.length >= this.maxConcurrency) break;
+        applyPendingUpdates(task);
         const deps = task.dependencies || [];
         const depsSatisfied = deps.every(
           (d) => outcomes.get(d)?.status === 'completed',
@@ -1059,13 +1221,24 @@ export class ParallelTaskScheduler {
           continue;
         }
 
-        if (depsSatisfied && canAcquireLocks(task)) {
-          acquireLocks(task);
+        if (!paused && depsSatisfied) {
           readyTasks.push(task);
         }
       }
 
-      if (readyTasks.length === 0 && running.size === 0 && pending.size > 0) {
+      // Sort ready tasks by descending priority so urgent tasks acquire locks and dispatch first
+      readyTasks.sort((a, b) => (b.priority ?? 100) - (a.priority ?? 100));
+      const dispatchTasks: CanonicalTaskEnvelope[] = [];
+      for (const task of readyTasks) {
+        if (running.size + dispatchTasks.length >= this.maxConcurrency) break;
+        if (canAcquireLocks(task)) {
+          acquireLocks(task);
+          controls?.onTaskStateChange?.(task.task_id, 'READY', 'Dependencies and file locks satisfied.');
+          dispatchTasks.push(task);
+        }
+      }
+
+      if (!paused && dispatchTasks.length === 0 && running.size === 0 && pending.size > 0) {
         // Explicit cycle or unsatisfied external dependency — do NOT bypass dependencies
         for (const t of pending.values()) {
           outcomes.set(t.task_id, {
@@ -1088,9 +1261,11 @@ export class ParallelTaskScheduler {
         break;
       }
 
-      const promises = readyTasks.map(async (task) => {
+      const promises = dispatchTasks.map(async (task) => {
         pending.delete(task.task_id);
         running.add(task.task_id);
+        const attempt = (attemptCounts.get(task.task_id) ?? 0) + 1;
+        attemptCounts.set(task.task_id, attempt);
         let worktreeInfo:
           | { worktreeDir: string; branchName?: string; isGitWorktree: boolean }
           | undefined;
@@ -1120,22 +1295,40 @@ export class ParallelTaskScheduler {
               }
             }
           }
-          outcomes.set(task.task_id, outcome);
+          if (
+            outcome.status === 'failed' &&
+            !signal?.aborted &&
+            attempt <= (task.retry_budget ?? 0) &&
+            !(outcome.error || '').includes('Worktree integration conflict')
+          ) {
+            controls?.onTaskStateChange?.(
+              task.task_id,
+              'QUEUED',
+              `Retrying attempt ${attempt}/${(task.retry_budget ?? 0) + 1} after failure.`,
+            );
+            pending.set(task.task_id, task);
+          } else {
+            outcomes.set(task.task_id, outcome);
+          }
         } catch (err) {
-          outcomes.set(task.task_id, {
-            task_id: task.task_id,
-            parent_id: task.parent_id,
-            assigned_to: task.assigned_to,
-            role: task.role,
-            status: 'failed',
-            execution_status: 'failed',
-            summary: `Execution error: ${(err as Error).message}`,
-            files_modified: [],
-            validation_passed: false,
-            validation_outputs: [],
-            duration_ms: 0,
-            error: (err as Error).message,
-          });
+          if (!signal?.aborted && attempt <= (task.retry_budget ?? 0)) {
+            pending.set(task.task_id, task);
+          } else {
+            outcomes.set(task.task_id, {
+              task_id: task.task_id,
+              parent_id: task.parent_id,
+              assigned_to: task.assigned_to,
+              role: task.role,
+              status: 'failed',
+              execution_status: 'failed',
+              summary: `Execution error: ${(err as Error).message}`,
+              files_modified: [],
+              validation_passed: false,
+              validation_outputs: [],
+              duration_ms: 0,
+              error: (err as Error).message,
+            });
+          }
         } finally {
           if (worktreeInfo && this.toolkit) {
             this.toolkit.removeIsolatedWorktree(
@@ -1151,7 +1344,7 @@ export class ParallelTaskScheduler {
       if (promises.length > 0) {
         await Promise.race(promises);
       } else {
-        await new Promise((r) => setTimeout(r, 20));
+        await new Promise((r) => setTimeout(r, paused ? 40 : 20));
       }
     }
 

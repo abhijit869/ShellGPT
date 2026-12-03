@@ -1,34 +1,34 @@
-# ShellGPT Architecture Guide
+# ShellGPT V5 Architecture Guide
 
 ## High-Level Architecture
 
 ```
-ShellGPT CLI / Terminal UI (apps/cli)
+ShellGPT CLI / Terminal UI (apps/cli — bin/shellgpt, bin/shellgpt.cmd)
   │
-  ├── Input & Command Parser (CLI subcommands + Interactive Slash Commands)
-  ├── Session & Context Manager (packages/memory — SQLite DatabaseSync + Context Compaction)
-  ├── ShellGPT Central Orchestrator (packages/core — 17-step State Machine + Self-Healing + Tool Effects Ledger)
-  │     ├── Intelligent 7-Tier Router (packages/router — Multi-Key Credential Profiles + /route explain)
-  │     ├── Antigravity, Codex & Hermes Instruction Bridge (packages/agents)
-  │     └── Parallel DAG Task Scheduler & Worktree Patch Integration
+  ├── Runtime Discovery & Host-Aware Setup (RuntimeCapabilityRegistry, SetupManager, Interactive Setup Wizard)
+  ├── Input & Command Parser (CLI subcommands + Interactive Slash Commands + Live Event Stream)
+  ├── Session & Context Manager (packages/memory — SQLite DatabaseSync + Project Memory + Compaction)
+  ├── ShellGPT Central Orchestrator (packages/core — 17-step State Machine + CanonicalContextEngine + Benchmarks)
+  │     ├── Intelligent 7-Tier Router (packages/router — Multi-Key Credential Profiles + Mode D Privacy Gate)
+  │     ├── InstructionBridge & AgentTeamCoordinator (packages/agents — Path-Scoped Rules & DAG Team Engine)
+  │     └── ParallelTaskScheduler & Worktree Patch Integration (.worktreeinclude safe copy)
   ├── Agent & Provider Adapters
   │     ├── Google Antigravity Adapter (packages/adapters-antigravity + services/antigravity-sidecar)
-  │     ├── OpenAI Codex Adapter (packages/adapters-codex)
-  │     ├── Hermes Agent ACP Adapter & Safe Importer (packages/adapters-hermes + packages/hermes-bridge)
+  │     ├── OpenAI Codex Adapter (packages/adapters-codex — JSON-RPC 2.0 app-server + exec --json)
+  │     ├── Hermes Agent ACP Adapter & Feature Bridge (packages/adapters-hermes + packages/hermes-bridge)
   │     ├── Optional Claude Code Adapter (packages/adapters-claude + gateway.py + server.py)
-  │     └── Universal Provider Gateway (packages/providers — 18+ providers, Gemini/Anthropic/Azure/OpenAI/Local)
+  │     └── Universal Provider Gateway (packages/providers — OpenAI/Responses/Anthropic/Gemini SSE + ProtocolPluginHandler)
   ├── MCP Client, Server & REA Integration
   │     ├── Native MCP Client (packages/mcp — @modelcontextprotocol/client stdio / Streamable HTTP / SSE)
-  │     ├── ShellGPT MCP Server (packages/mcp-server — permission-bounded delegate_to_agent)
+  │     ├── Persistent Stdio ShellGPT MCP Server (packages/mcp-server — delegate_to_agent)
   │     └── REA Reverse Engineering (packages/rea — morluto/rea dynamic MCP integration)
-  ├── Compatibility & Extensibility Engine
-  │     ├── Claude Compatibility Engine (packages/claude-compat — native, compatible, hybrid, migration)
-  │     ├── Skills System (packages/skills — 13 native skills + dynamic ecosystem discovery)
-  │     ├── Lifecycle Hook Engine (packages/hooks — SHA-256 digest trust + PermissionEngine gating)
-  │     └── Plugin Quarantine Registry (packages/plugins — DISCOVERED->INSPECTED->VALIDATED->APPROVED->ENABLED)
+  ├── Compatibility, Extensibility & Observability
+  │     ├── Claude Compatibility Engine (packages/claude-compat — commands, agents, output styles, marketplace)
+  │     ├── Skills, TOCTOU-Verified Hooks & Plugins (packages/skills, packages/hooks, packages/plugins)
+  │     └── Redacted JSONL Logs, Diagnostics Bundle Export & Opt-In OTLP (packages/telemetry)
   ├── Security & Sandbox Kernel
-  │     ├── Permission & Policy Engine (packages/permissions — 5 modes, O_NOFOLLOW, network policy, secret redaction)
-  │     └── Subprocess Sandbox (packages/sandbox — buildScopedEnv allowlists, PGID kill, network proxy/unshare isolation)
+  │     ├── Permission & Policy Engine (packages/permissions — 5 modes, O_NOFOLLOW, network policy, redaction)
+  │     └── Subprocess Sandbox (packages/sandbox — buildScopedEnv, PGID kill, bwrap/unshare/sandbox-exec)
   └── Coding & Git Toolkit (packages/tools — MultiEdit, DeleteFile, NotebookEdit, WebFetch, Todo, worktree patches)
 ```
 

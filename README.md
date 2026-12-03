@@ -7,13 +7,14 @@
 ## Architecture & Autonomous Multi-Agent Runtime (SAOE)
 
 ShellGPT is governed by the central **ShellGPT Agent Orchestration Engine (`ShellGPTOrchestrator` / SAOE)**:
-- **Central Control & Sandbox Kernel**: Uniform `AgentRuntime` lifecycle, `PermissionEngine` (`read-only`, `ask`, `workspace-write`, `trusted-automation`, `sandbox` with `O_NOFOLLOW` descriptor I/O and network policy), and `@shellgpt/sandbox` (`buildScopedEnv` positive env allowlists, detached PGID tree termination, proxy blackholes).
+- **Multi-Dimensional Runtime Discovery & Setup**: `RuntimeCapabilityRegistry` (`shellgpt runtime list|discover|doctor|check`) evaluates 13 capability dimensions across 11 states (`NOT_INSTALLED` through `LIVE_VERIFIED`), paired with `SetupManager` (`shellgpt setup --dry-run`, `apps/cli/src/setup-wizard.ts`).
+- **Central Control & Sandbox Kernel**: Uniform `AgentRuntime` lifecycle, `PermissionEngine` (`read-only`, `ask`, `workspace-write`, `trusted-automation`, `sandbox` with `O_NOFOLLOW` descriptor I/O and network policy), `@shellgpt/sandbox` (`buildScopedEnv` positive env allowlists, detached PGID tree termination, `bwrap`/`unshare`/`sandbox-exec`), and Red Team Round 2 TOCTOU hardening (`SG-17`..`SG-20`).
 - **5 Execution Modes**:
-  - **Mode A (Custom API / Universal Provider Gateway)**: 8-round tool loop (`NATIVE_TOOL_SCHEMAS`, `multi_edit`, `delete_file`, `notebook_edit`, `web_fetch`, `todo_write`) across 18+ provider profiles with multi-key `CredentialProfile` budget failover (`Gemini`, `Anthropic`, `Azure OpenAI`, `OpenAI`, `Asemprotic`, etc.).
-  - **Mode B (Antigravity Primary Brain)**: Google Antigravity controller delegating implementation tasks to Codex.
-  - **Mode C (Codex Primary Brain)**: OpenAI Codex controller delegating architecture/research to Antigravity.
-  - **Mode D (Local Model Recovery)**: Ollama, vLLM, LM Studio, or llama.cpp offline recovery.
-  - **Mode E (Hermes Agent ACP)**: Managed Hermes Agent integration over ACP stdio JSON-RPC (`@shellgpt/adapters-hermes`) and safe config/skill dry-run importer (`@shellgpt/hermes-bridge`).
+  - **Mode A (Custom API / Universal Provider Gateway)**: 8-round tool loop (`NATIVE_TOOL_SCHEMAS`) across OpenAI (Chat + Responses API SSE), Anthropic (`/v1/messages` SSE), Gemini (`:streamGenerateContent?alt=sse`), pluggable `ProtocolPluginHandler`, and multi-key `CredentialProfile` budget/expiry failover.
+  - **Mode B (Antigravity Primary Brain)**: Google Antigravity controller with live tool-event streaming, thread continuation, and delegation to Codex.
+  - **Mode C (Codex Primary Brain)**: OpenAI Codex (`app-server` JSON-RPC 2.0 + `exec --json` fallback) with approval callbacks and delegation to Antigravity.
+  - **Mode D (Local Model Recovery)**: Ollama, vLLM, LM Studio, or llama.cpp offline recovery with strict `local-only`, `privacy-first`, and `dataSharingAllowed: false` cloud-worker gates.
+  - **Mode E (Hermes Agent ACP)**: Managed Hermes Agent integration over ACP stdio JSON-RPC with `mcpServers` propagation, builtin toolsets, and safe config/skill dry-run importer (`@shellgpt/hermes-bridge`).
 - **Bidirectional Agent Delegation (`delegate_to_agent`) & ShellGPT MCP Server**:
   - Antigravity ↔ Codex ↔ Hermes via `DelegationSafetyGuard` (depth/budget ceilings), `tool_effects` SQLite idempotency ledger, git worktree patch integration, and `ShellGPTMcpServer` (`@shellgpt/mcp-server`).
 - **First-Class REA & MCP Integration**: Native `@modelcontextprotocol/client` v2.3.1 (trust-gated workspace configs, `ask`-mode enforcement, tag-breakout sanitization) and dynamic `morluto/rea` integration.
@@ -33,16 +34,29 @@ ShellGPT is governed by the central **ShellGPT Agent Orchestration Engine (`Shel
 # 2. Launch interactive Terminal UI
 ./bin/shellgpt
 
-# 3. Select Primary Brain, Explain Routing, or Inspect Agents
+# 3. Runtime Discovery, Setup, Repair, Indexing & Team Orchestration
+./bin/shellgpt runtime list --json
+./bin/shellgpt runtime check antigravity --json
+./bin/shellgpt runtime repair antigravity --dry-run
+./bin/shellgpt setup --dry-run
+./bin/shellgpt verify live --dry-run
+./bin/shellgpt index build
+./bin/shellgpt team auto "Implement feature and verify tests"
+./bin/shellgpt palette --json
+
+# 4. Select Primary Brain, Explain Routing, or Inspect Agents
 ./bin/shellgpt brain status
 ./bin/shellgpt route explain
 ./bin/shellgpt brain antigravity
 ./bin/shellgpt brain codex
 ./bin/shellgpt brain hermes
 
-# 4. Credential Profiles, Compatibility, Provenance & Security
-./bin/shellgpt profile add work openai OPENAI_API_KEY 10 25
+# 5. Credential Profiles, Compatibility, Observability & Benchmarks
+./bin/shellgpt profile add work openai OPENAI_API_KEY 10 25 --expires 2027-01-01T00:00:00Z
 ./bin/shellgpt profile list
+./bin/shellgpt logs agent
+./bin/shellgpt diagnostics export
+./bin/shellgpt benchmark --json
 ./bin/shellgpt compat validate
 ./bin/shellgpt compat diff
 ./bin/shellgpt import claude --dry-run --project
@@ -73,7 +87,10 @@ npm run test:all
 | Command | Action |
 | --- | --- |
 | `/brain <mode>` | Switch brain (`auto`, `antigravity`, `codex`, `hermes`, `api`, `local`, `status`, `fallback`, `reset`) |
-| `/route explain` | Explain model/provider eligibility and routing selection |
+| `/route <subcmd>` | Route inspection, strategy (`adaptive`, `max-quality`), SQLite `history`, `stats`, and `reset-learning` |
+| `/team <subcmd>` | Autonomous team workflows (`solo`, `pair`, `full`, `review`, `redteam`, `auto`, `pause`, `resume`, `cancel`) |
+| `/index <subcmd>` | Incremental local repository indexing (`build`, `status`, `search <q>`, `refresh`, `clear`) |
+| `/palette [query]` | Fuzzy-search 14 categories of ShellGPT commands (`/display compact\|expanded` toggles view) |
 | `/profile <subcmd>` | Manage named credential profiles, budgets, and revocation (`list`, `add`, `use`, `budget`, `revoke`) |
 | `/agent <mode>` | Switch or inspect agents (`antigravity`, `codex`, `hermes`, `auto`, `status`, `route`) |
 | `/compat` / `/import` | Run Claude/Hermes compatibility diagnostics and dry-run imports |
@@ -88,6 +105,10 @@ npm run test:all
 
 ### Documentation
 
+- **[V6 Release Notes](docs/v6/RELEASE_NOTES.md)**, **[V6 Benchmarks](docs/v6/BENCHMARKS_V6.md)**, & **[Clean Install Verification](docs/v6/CLEAN_INSTALL_VERIFICATION.md)** — V6 architecture additions, lazy startup optimizations, and standalone packaging.
+- **[Red Team Reports](docs/security/RED_TEAM_V6_REPORT.md)** (`SG-01`..`SG-23`) — Complete V4, V5 Round 2, and V6 Round 3 security findings and regression tests.
+- **[V5 Release Notes](docs/v5/RELEASE_NOTES.md)** & **[Upgrade Guide](docs/v5/UPGRADE_GUIDE.md)** — V5 architecture additions and live verification reports (`ANTIGRAVITY`, `CODEX`, `HERMES`, `REA`, `BENCHMARKS`).
+- **[Third-Party Notices](THIRD_PARTY_NOTICES.md)** & **[Release Manifest](docs/release/sbom.cdx.json)** — CycloneDX SBOM and SHA-256 checksums.
 - **[Implementation Status (Machine-Readable)](docs/implementation-status.json)** — Detailed inventory of modules, subsystems, and runtime environment detection.
 - **[Architecture Guide](docs/ARCHITECTURE.md)** — Control layer, 5 execution modes (Modes A–E), 7-tier routing engine, canonical task delegation envelope, and instruction precedence bridge.
 - **[Feature Implementation Matrix](docs/FEATURE_MATRIX.md)** — Verified status of every subsystem (`Tested`, `Requires configuration`, `Blocked`).

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 
 export type NetworkPolicy = 'allow' | 'deny' | 'allowlist';
@@ -42,6 +43,7 @@ const SAFE_BASE_ENV_KEYS = [
 const ALWAYS_STRIPPED_KEYS = new Set([
   'NODE_TEST_CONTEXT',
   'SHELLGPT_API_KEY',
+  'SHELLGPT_MASTER_KEY',
   'ASEMPROTIC_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
@@ -167,6 +169,151 @@ export function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = 'S
   }
 }
 
+/**
+ * Best-effort cross-platform termination of a known child PID / process group.
+ */
+export function killPid(pid: number, signal: NodeJS.Signals = 'SIGKILL'): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        timeout: 3000,
+      });
+    } catch {
+      // Process already exited
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Process already exited
+    }
+  }
+}
+
+export interface ExecutableInspection {
+  discovered: boolean;
+  executable: boolean;
+  symlinkPresent: boolean;
+  brokenSymlink: boolean;
+  binaryPath?: string;
+  resolvedPath?: string;
+  symlinkTarget?: string;
+}
+
+export interface SandboxCapabilityReport {
+  platform: NodeJS.Platform;
+  arch: string;
+  isWsl: boolean;
+  isContainer: boolean;
+  isCodespaces: boolean;
+  bwrapInstalled: boolean;
+  bwrapOperational: boolean;
+  unshareInstalled: boolean;
+  unshareNetOperational: boolean;
+  sandboxExecInstalled: boolean;
+  dockerInstalled: boolean;
+  osFilesystemIsolationAvailable: boolean;
+  osNetworkIsolationAvailable: boolean;
+  readOnlyHomeSubdirs: string[];
+}
+
+function isExecutableFile(targetPath: string): boolean {
+  try {
+    const st = fs.statSync(targetPath);
+    if (!st.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    fs.accessSync(targetPath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Shared cross-platform binary and symlink inspection used by all runtime adapters.
+ * Distinguishes working symlinks (executable=true) from dangling/unmounted symlinks (brokenSymlink=true).
+ */
+export function inspectExecutable(
+  binaryHint: string,
+  extraCandidates: string[] = [],
+): ExecutableInspection {
+  const candidates = Array.from(new Set([binaryHint, ...extraCandidates].filter(Boolean)));
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+
+  for (const candidate of candidates) {
+    let candidatePath: string | undefined;
+    if (path.isAbsolute(candidate)) {
+      candidatePath = candidate;
+    } else {
+      try {
+        const found = execFileSync(finder, [candidate], {
+          env: buildScopedEnv(),
+          encoding: 'utf8',
+          timeout: 2500,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+          .trim()
+          .split(/\r?\n/)[0];
+        if (found) candidatePath = found;
+      } catch {
+        continue;
+      }
+    }
+
+    if (!candidatePath) continue;
+    try {
+      const lstat = fs.lstatSync(candidatePath);
+      if (lstat.isSymbolicLink()) {
+        const symlinkTarget = fs.readlinkSync(candidatePath);
+        const targetExists = fs.existsSync(candidatePath);
+        const executable = targetExists && isExecutableFile(candidatePath);
+        let resolvedPath: string | undefined;
+        if (targetExists) {
+          try {
+            resolvedPath = fs.realpathSync(candidatePath);
+          } catch {
+            resolvedPath = undefined;
+          }
+        }
+        return {
+          discovered: true,
+          executable,
+          symlinkPresent: true,
+          brokenSymlink: !targetExists,
+          binaryPath: candidatePath,
+          resolvedPath,
+          symlinkTarget,
+        };
+      }
+      if (lstat.isFile()) {
+        return {
+          discovered: true,
+          executable: isExecutableFile(candidatePath),
+          symlinkPresent: false,
+          brokenSymlink: false,
+          binaryPath: candidatePath,
+          resolvedPath: fs.realpathSync(candidatePath),
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return {
+    discovered: false,
+    executable: false,
+    symlinkPresent: false,
+    brokenSymlink: false,
+  };
+}
+
 export interface SandboxedSpawnOptions {
   command: string;
   args: string[];
@@ -178,6 +325,8 @@ export interface SandboxedSpawnOptions {
   signal?: AbortSignal;
   sandboxMode?: 'none' | 'restricted' | 'strict';
   networkPolicy?: NetworkPolicy;
+  filesystemIsolation?: 'none' | 'workspace-ro' | 'workspace-rw';
+  requireOsIsolation?: boolean;
   stdinData?: string;
   onStdoutLine?: (line: string) => void;
   onStderrChunk?: (text: string) => void;
@@ -220,7 +369,106 @@ function canUseLinuxUnshareNet(): boolean {
   }
 }
 
+function canUseLinuxBwrap(): boolean {
+  if (process.platform !== 'linux' || !commandExists('bwrap')) return false;
+  try {
+    execFileSync('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', 'true'], {
+      stdio: 'ignore',
+      timeout: 1500,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canUseDarwinSandboxExec(): boolean {
+  if (process.platform !== 'darwin' || !commandExists('sandbox-exec')) return false;
+  try {
+    execFileSync('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+      stdio: 'ignore',
+      timeout: 1500,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 let cachedUnshareNetSupport: boolean | undefined;
+let cachedBwrapSupport: boolean | undefined;
+let cachedDarwinSandboxExecSupport: boolean | undefined;
+
+/**
+ * Probes host/container OS-level sandbox primitives without attempting any container escape.
+ */
+export function detectSandboxCapabilities(): SandboxCapabilityReport {
+  let isWsl = Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
+  if (!isWsl && process.platform === 'linux') {
+    try {
+      const procVer = fs.readFileSync('/proc/version', 'utf8');
+      isWsl = /microsoft|wsl/i.test(procVer);
+    } catch {
+      // Ignore
+    }
+  }
+
+  let isContainer = fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv');
+  if (!isContainer && process.platform === 'linux') {
+    try {
+      const cgroup = fs.readFileSync('/proc/1/cgroup', 'utf8');
+      isContainer = /(docker|containerd|kubepods|lxc)/i.test(cgroup);
+    } catch {
+      // Ignore
+    }
+  }
+  const isCodespaces = Boolean(process.env.CODESPACES || process.env.GITHUB_CODESPACE_TOKEN);
+  if (isCodespaces) isContainer = true;
+
+  const bwrapInstalled = process.platform === 'linux' && commandExists('bwrap');
+  if (cachedBwrapSupport === undefined) {
+    cachedBwrapSupport = canUseLinuxBwrap();
+  }
+  const unshareInstalled = process.platform === 'linux' && commandExists('unshare');
+  if (cachedUnshareNetSupport === undefined) {
+    cachedUnshareNetSupport = canUseLinuxUnshareNet();
+  }
+  const sandboxExecInstalled = process.platform === 'darwin' && commandExists('sandbox-exec');
+  if (cachedDarwinSandboxExecSupport === undefined) {
+    cachedDarwinSandboxExecSupport = canUseDarwinSandboxExec();
+  }
+  const dockerInstalled = commandExists('docker');
+
+  const readOnlyHomeSubdirs: string[] = [];
+  const home = os.homedir();
+  for (const rel of ['.gemini/antigravity-cli', '.codex', '.claude', '.hermes', '.local/bin']) {
+    const abs = path.join(home, rel);
+    if (fs.existsSync(abs)) {
+      try {
+        fs.accessSync(abs, fs.constants.W_OK);
+      } catch {
+        readOnlyHomeSubdirs.push(rel);
+      }
+    }
+  }
+
+  return {
+    platform: process.platform,
+    arch: process.arch,
+    isWsl,
+    isContainer,
+    isCodespaces,
+    bwrapInstalled,
+    bwrapOperational: cachedBwrapSupport,
+    unshareInstalled,
+    unshareNetOperational: cachedUnshareNetSupport,
+    sandboxExecInstalled,
+    dockerInstalled,
+    osFilesystemIsolationAvailable: cachedBwrapSupport || cachedDarwinSandboxExecSupport,
+    osNetworkIsolationAvailable: cachedUnshareNetSupport || cachedBwrapSupport,
+    readOnlyHomeSubdirs,
+  };
+}
 
 /**
  * Executes a subprocess inside an enforced process-group, environment, working-directory,
@@ -239,7 +487,28 @@ export async function runSandboxedProcess(
 
   const sandboxMode = options.sandboxMode ?? 'restricted';
   const denyNetwork = options.networkPolicy === 'deny' || sandboxMode === 'strict';
+  const fsIsolation = options.filesystemIsolation ?? 'none';
   const isolationApplied: string[] = ['positive-env-allowlist', 'process-group-pgid'];
+
+  if (cachedUnshareNetSupport === undefined) {
+    cachedUnshareNetSupport = canUseLinuxUnshareNet();
+  }
+  if (cachedBwrapSupport === undefined) {
+    cachedBwrapSupport = canUseLinuxBwrap();
+  }
+  if (cachedDarwinSandboxExecSupport === undefined) {
+    cachedDarwinSandboxExecSupport = canUseDarwinSandboxExec();
+  }
+
+  if (options.requireOsIsolation) {
+    const hasNetIso = !denyNetwork || cachedUnshareNetSupport || cachedBwrapSupport;
+    const hasFsIso = fsIsolation === 'none' || cachedBwrapSupport || cachedDarwinSandboxExecSupport;
+    if (!hasNetIso || !hasFsIso) {
+      throw new Error(
+        `Strict OS sandbox isolation requested (denyNetwork=${denyNetwork}, fs=${fsIsolation}) but required kernel primitives (bwrap/unshare/sandbox-exec) are unavailable in this environment.`,
+      );
+    }
+  }
 
   let tempIsolatedDir: string | undefined;
   let isolatedHome = options.envOptions?.isolatedHome;
@@ -271,15 +540,47 @@ export async function runSandboxedProcess(
   let execBin = options.command;
   let execArgs = [...options.args];
 
-  if (denyNetwork && process.platform === 'linux') {
-    if (cachedUnshareNetSupport === undefined) {
-      cachedUnshareNetSupport = canUseLinuxUnshareNet();
-    }
-    if (cachedUnshareNetSupport) {
-      execArgs = ['--net', '--map-root-user', execBin, ...execArgs];
-      execBin = 'unshare';
-      isolationApplied.push('linux-netns-unshare');
-    }
+  if (process.platform === 'linux' && fsIsolation !== 'none' && cachedBwrapSupport) {
+    const bwrapArgs = [
+      '--die-with-parent',
+      '--ro-bind',
+      '/',
+      '/',
+      '--dev',
+      '/dev',
+      '--proc',
+      '/proc',
+      ...(fsIsolation === 'workspace-rw'
+        ? ['--bind', resolvedRoot, resolvedRoot]
+        : ['--ro-bind', resolvedRoot, resolvedRoot]),
+      ...(isolatedTmp ? ['--bind', isolatedTmp, isolatedTmp] : []),
+      ...(isolatedHome ? ['--bind', isolatedHome, isolatedHome] : []),
+      ...(denyNetwork ? ['--unshare-net'] : []),
+      '--chdir',
+      resolvedCwd,
+      execBin,
+      ...execArgs,
+    ];
+    execBin = 'bwrap';
+    execArgs = bwrapArgs;
+    isolationApplied.push(`linux-bwrap-${fsIsolation}`);
+    if (denyNetwork) isolationApplied.push('linux-bwrap-netns');
+  } else if (process.platform === 'darwin' && fsIsolation !== 'none' && cachedDarwinSandboxExecSupport) {
+    const escapedPaths = [resolvedRoot, isolatedTmp, isolatedHome]
+      .filter((p): p is string => Boolean(p))
+      .map((p) => `(subpath "${p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`)
+      .join(' ');
+    const profile =
+      fsIsolation === 'workspace-rw'
+        ? `(version 1)(allow default)${denyNetwork ? '(deny network*)' : ''}(deny file-write*)(allow file-write* ${escapedPaths})`
+        : `(version 1)(allow default)${denyNetwork ? '(deny network*)' : ''}(deny file-write*)${isolatedTmp || isolatedHome ? `(allow file-write* ${[isolatedTmp, isolatedHome].filter(Boolean).map((p) => `(subpath "${String(p).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`).join(' ')})` : ''}`;
+    execArgs = ['-p', profile, execBin, ...execArgs];
+    execBin = 'sandbox-exec';
+    isolationApplied.push(`darwin-sandbox-exec-${fsIsolation}`);
+  } else if (denyNetwork && process.platform === 'linux' && cachedUnshareNetSupport) {
+    execArgs = ['--net', '--map-root-user', execBin, ...execArgs];
+    execBin = 'unshare';
+    isolationApplied.push('linux-netns-unshare');
   }
 
   const timeoutMs = options.timeoutMs ?? 60000;
@@ -406,4 +707,72 @@ export async function runSandboxedProcess(
       });
     });
   });
+}
+
+/**
+ * Safely snapshots regular files in a workspace without following symbolic links.
+ */
+export function captureWorkspaceSnapshot(rootDir: string): Map<string, string> {
+  const snap = new Map<string, string>();
+  const skipDirs = new Set(['.git', 'node_modules', '__pycache__', '.shellgpt', 'dist']);
+  const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+
+  const walk = (dir: string, depth = 0): void => {
+    if (depth > 6) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (skipDirs.has(e.name) || e.isSymbolicLink()) continue;
+      const full = path.join(dir, e.name);
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      if (e.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (e.isFile()) {
+        try {
+          const lstat = fs.lstatSync(full);
+          if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+          if (lstat.size <= 512 * 1024) {
+            const fd = fs.openSync(full, fs.constants.O_RDONLY | noFollow);
+            try {
+              const buf = fs.readFileSync(fd);
+              snap.set(rel, crypto.createHash('sha256').update(buf).digest('hex'));
+            } finally {
+              fs.closeSync(fd);
+            }
+          } else {
+            snap.set(rel, `${lstat.size}:${lstat.mtimeMs}`);
+          }
+        } catch {
+          // Ignore unreadable or changing files
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return snap;
+}
+
+/**
+ * Computes sorted relative paths created, modified, or removed between two snapshots.
+ */
+export function diffWorkspaceSnapshots(
+  before: Map<string, string>,
+  after: Map<string, string>,
+): string[] {
+  const changed: string[] = [];
+  for (const [rel, hash] of after.entries()) {
+    if (before.get(rel) !== hash) {
+      changed.push(rel);
+    }
+  }
+  for (const rel of before.keys()) {
+    if (!after.has(rel)) {
+      changed.push(rel);
+    }
+  }
+  return changed.sort();
 }

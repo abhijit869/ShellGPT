@@ -13,7 +13,10 @@ export interface Resolution {
 const scopes: Scope[] = ['defaults', 'user', 'project', 'local', 'session', 'organization', 'security'];
 // Only fields with a real consumer may become effective settings. In particular, do not
 // weaken permissions by parsing allow/deny syntax without an enforcement implementation.
-const supported = z.object({ model: z.string().min(1).max(256).optional() });
+const supported = z.object({
+  model: z.string().min(1).max(256).optional(),
+  outputStyle: z.enum(['compact', 'standard', 'verbose', 'json']).optional(),
+});
 const unsafe = new Set(['__proto__', 'prototype', 'constructor']);
 export function validateSettings(value: unknown, source: string): { values: Record<string, unknown>; diagnostics: Diagnostic[] } {
   const object = z.record(z.string(), z.unknown()).safeParse(value);
@@ -21,7 +24,7 @@ export function validateSettings(value: unknown, source: string): { values: Reco
   const diagnostics: Diagnostic[] = [];
   for (const field of Object.keys(object.data)) {
     if (unsafe.has(field)) diagnostics.push({ source, field, severity: 'error', message: 'Unsafe object key.' });
-    else if (field !== 'model' && field !== '$schema') diagnostics.push({ source, field, severity: 'unsupported', message: 'Not applied or imported by this compatibility version.' });
+    else if (!['model', '$schema', 'outputStyle'].includes(field)) diagnostics.push({ source, field, severity: 'unsupported', message: 'Not applied or imported by this compatibility version.' });
   }
   const result = supported.safeParse(object.data);
   if (!result.success) {

@@ -3,12 +3,27 @@ import * as readline from 'node:readline';
 import * as path from 'node:path';
 import {
   ShellGPTOrchestrator,
+  runBenchmarks,
+  type BenchmarkCategory,
+  type TeamExecutionMode,
   type RouteDecision,
 } from '@shellgpt/core';
 import type { ExecutionMode, PermissionMode } from '@shellgpt/config';
 import { BUILTIN_WORKER_ROLES, type WorkerRoleName } from '@shellgpt/agents';
+import { RoutingStrategySchema } from '@shellgpt/router';
 import { estimateTokens } from '@shellgpt/memory';
-import { ClaudeConfigCompatibilityEngine } from '../../../packages/claude-compat/src/index.ts';
+import {
+  ClaudeConfigCompatibilityEngine,
+  discoverCustomCommands,
+  expandCustomCommandPrompt,
+  discoverCustomAgents,
+  discoverOutputStyles,
+  discoverMarketplacePlugins,
+  BUILTIN_OUTPUT_STYLES,
+  loadKeybindings,
+} from '../../../packages/claude-compat/src/index.ts';
+import { BUILTIN_TOOLSETS, type ToolsetProfileName } from '@shellgpt/hermes-bridge';
+import { CommandPaletteRegistry, type PaletteCategory } from './palette.ts';
 
 export const SHELLGPT_ASCII_BANNER = [
   '  ____  _          _ _  ____ ____ _____ ',
@@ -109,10 +124,25 @@ export const SLASH_COMMANDS = [
   '/agents',
   '/route',
   '/route explain',
+  '/route strategy',
+  '/route priority',
+  '/route history',
+  '/route stats',
+  '/route reset-learning',
+  '/route health',
+  '/index build',
+  '/index status',
+  '/index search',
+  '/index refresh',
+  '/index clear',
   '/delegate',
   '/workers',
   '/tasks',
   '/model',
+  '/model auto',
+  '/model search',
+  '/model info',
+  '/model refresh',
   '/provider',
   '/provider test',
   '/provider priority',
@@ -123,6 +153,8 @@ export const SLASH_COMMANDS = [
   '/profile budget',
   '/profile revoke',
   '/profile unrevoke',
+  '/profile rotate',
+  '/profile remove',
   '/gateway',
   '/mcp list',
   '/mcp add',
@@ -146,9 +178,24 @@ export const SLASH_COMMANDS = [
   '/permissions',
   '/config',
   '/memory',
+  '/remember',
+  '/output-style',
   '/skills',
+  '/skills pending',
+  '/skills review',
+  '/skills approve',
+  '/skills reject',
+  '/skills edit',
+  '/skills disable',
+  '/skills delete',
+  '/skills run',
+  '/palette',
+  '/commands',
+  '/display compact',
+  '/display expanded',
   '/hooks',
   '/plugins',
+  '/plugins marketplace',
   '/plugin',
   '/compat',
   '/import',
@@ -169,16 +216,40 @@ export const SLASH_COMMANDS = [
   '/session delete',
   '/resume',
   '/plan',
+  '/history',
+  '/history search',
+  '/context',
+  '/toolset',
+  '/schedule',
+  '/team',
+  '/team solo',
+  '/team pair',
+  '/team full',
+  '/team review',
+  '/team redteam',
+  '/team auto',
+  '/team status',
+  '/team roles',
+  '/team pause',
+  '/team resume',
+  '/team cancel',
   '/compact',
   '/clear',
   '/status',
   '/doctor',
+  '/runtime list',
+  '/runtime discover',
+  '/runtime check',
+  '/setup',
   '/checkpoint',
   '/undo',
   '/rewind',
   '/rollback',
   '/verify',
   '/usage',
+  '/logs',
+  '/diagnostics export',
+  '/benchmark',
   '/budget',
   '/dashboard',
   '/theme',
@@ -191,28 +262,60 @@ export const SLASH_COMMANDS = [
  * Formats markdown, code blocks, and file paths for rich terminal display.
  */
 export function renderTerminalMarkdown(text: string, theme: ThemePalette): string {
+  const effectiveTheme = process.env.NO_COLOR ? THEMES.accessible : theme;
   const lines = text.split(/\r?\n/);
   let inCodeBlock = false;
+  let codeLang = '';
   const rendered: string[] = [];
 
   for (const line of lines) {
     if (line.trim().startsWith('```')) {
       inCodeBlock = !inCodeBlock;
-      rendered.push(`${theme.border}${line}${theme.reset}`);
+      codeLang = inCodeBlock ? line.trim().slice(3).trim().toLowerCase() : '';
+      rendered.push(`${effectiveTheme.border}${line}${effectiveTheme.reset}`);
       continue;
     }
     if (inCodeBlock) {
-      rendered.push(`  ${theme.code}${line}${theme.reset}`);
+      if (!effectiveTheme.code) {
+        rendered.push(`  ${line}`);
+        continue;
+      }
+      if (codeLang === 'diff') {
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
+          rendered.push(`  ${effectiveTheme.headerBg}${line}${effectiveTheme.reset}`);
+        } else if (line.startsWith('@@')) {
+          rendered.push(`  ${effectiveTheme.accent}${line}${effectiveTheme.reset}`);
+        } else if (line.startsWith('+')) {
+          rendered.push(`  ${effectiveTheme.success}${line}${effectiveTheme.reset}`);
+        } else if (line.startsWith('-')) {
+          rendered.push(`  ${effectiveTheme.error}${line}${effectiveTheme.reset}`);
+        } else {
+          rendered.push(`  ${effectiveTheme.muted}${line}${effectiveTheme.reset}`);
+        }
+        continue;
+      }
+      const trimmedCode = line.trimStart();
+      if (trimmedCode.startsWith('//') || trimmedCode.startsWith('#')) {
+        rendered.push(`  ${effectiveTheme.muted}${line}${effectiveTheme.reset}`);
+      } else {
+        const highlighted = line
+          .replace(/('[^']*'|"[^"]*"|`[^`]*`)/g, `${effectiveTheme.success}$1${effectiveTheme.code}`)
+          .replace(
+            /\b(import|export|from|const|let|var|function|async|await|return|if|else|for|while|class|interface|type|def|true|false|null|undefined)\b/g,
+            `${effectiveTheme.accent}$1${effectiveTheme.code}`,
+          );
+        rendered.push(`  ${effectiveTheme.code}${highlighted}${effectiveTheme.reset}`);
+      }
       continue;
     }
     if (/^#{1,3}\s+/.test(line)) {
-      rendered.push(`${theme.headerBg}${line}${theme.reset}`);
+      rendered.push(`${effectiveTheme.headerBg}${line}${effectiveTheme.reset}`);
       continue;
     }
     // Highlight file paths
     const withPaths = line.replace(
       /\b((?:\.\/|\/)?[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.(?:ts|js|py|json|yaml|md|sh))\b/g,
-      `${theme.path}$1${theme.reset}`,
+      `${effectiveTheme.path}$1${effectiveTheme.reset}`,
     );
     rendered.push(withPaths);
   }
@@ -222,7 +325,10 @@ export function renderTerminalMarkdown(text: string, theme: ThemePalette): strin
 
 export class ShellGPTTerminalUI {
   private readonly orchestrator: ShellGPTOrchestrator;
+  public readonly palette: CommandPaletteRegistry = new CommandPaletteRegistry();
   private theme: ThemePalette;
+  private displayMode: 'compact' | 'expanded' = 'expanded';
+  private collapsedToolOutputs = true;
   private activeTurnAbort?: AbortController;
   private agentStates: {
     antigravity: 'idle' | 'running' | 'blocked' | 'disabled' | 'unverified';
@@ -260,6 +366,11 @@ export class ShellGPTTerminalUI {
   }
 
   private getKeybindingHint(): string {
+    const mode = this.orchestrator.configManager.get().compatibility.mode;
+    const kbList = loadKeybindings(this.orchestrator.configManager.getGlobalConfigDir().replace(/\/\.shellgpt$/, ''), mode);
+    if (kbList.length > 0) {
+      return `Shortcuts (${kbList.length} custom bindings loaded): /help | /brain | /profile | /diff | /mode | Ctrl+C cancel | /exit`;
+    }
     const kbPath = path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'keybindings.json');
     try {
       if (fs.existsSync(kbPath) && !fs.lstatSync(kbPath).isSymbolicLink()) {
@@ -277,6 +388,75 @@ export class ShellGPTTerminalUI {
     this.orchestrator = orchestrator;
     const cfgTheme = orchestrator.configManager.get().general.theme;
     this.theme = this.resolveTheme(cfgTheme);
+  }
+
+  private getActiveTheme(): ThemePalette {
+    return process.env.NO_COLOR ? THEMES.accessible : this.theme;
+  }
+
+  public getDisplayMode(): 'compact' | 'expanded' {
+    return this.displayMode;
+  }
+
+  public setDisplayMode(mode: 'compact' | 'expanded'): void {
+    this.displayMode = mode;
+  }
+
+  public getCompletions(line: string): [string[], string] {
+    const atMatch = /(^|\s)@([^\s]*)$/.exec(line);
+    if (atMatch) {
+      const partial = atMatch[2].toLowerCase();
+      const files = this.orchestrator.toolkit
+        .searchFiles()
+        .filter((f) => f.toLowerCase().includes(partial))
+        .slice(0, 20)
+        .map((f) => `${line.slice(0, line.length - partial.length)}${f}`);
+      return [files, line];
+    }
+    const hits = SLASH_COMMANDS.filter((c) => c.startsWith(line));
+    return [hits.length ? hits : SLASH_COMMANDS, line];
+  }
+
+  public formatToolOutputPreview(toolName: string, output: string): string {
+    const lines = output.split(/\r?\n/);
+    if (this.displayMode === 'expanded' && !this.collapsedToolOutputs) {
+      return `[Tool ${toolName}]\n${output}`;
+    }
+    if (lines.length <= 6 && output.length <= 420) {
+      return `[Tool ${toolName}] ${output.trim()}`;
+    }
+    const preview = lines.slice(0, 4).join('\n').slice(0, 280);
+    return `[Tool ${toolName}] (${lines.length} lines, collapsed — use \`/display expanded\` to expand)\n${preview}\n...`;
+  }
+
+  public dispatchTerminalKey(keySequence: string): { action: string; output?: string } {
+    const key = keySequence.trim().toLowerCase();
+    if (key === 'ctrl+c') {
+      if (this.activeTurnAbort) {
+        this.activeTurnAbort.abort(new Error('Cancelled by user (SIGINT)'));
+        return { action: 'cancel_active_turn', output: 'Cancellation requested for active task.' };
+      }
+      return { action: 'prompt_exit', output: 'No active turn running; press Ctrl+C again or /exit.' };
+    }
+    if (key === 'ctrl+t') {
+      this.displayMode = this.displayMode === 'expanded' ? 'compact' : 'expanded';
+      this.collapsedToolOutputs = this.displayMode === 'compact';
+      return { action: 'toggle_display_mode', output: `Display mode switched to "${this.displayMode}".` };
+    }
+    if (key === 'ctrl+p') {
+      return { action: 'open_palette', output: this.palette.formatMarkdown() };
+    }
+    if (key === 'ctrl+l') {
+      return { action: 'clear_screen', output: '\x1b[2J\x1b[H' };
+    }
+    if (key === 'ctrl+r') {
+      const recent = this.orchestrator.memory.getMessages(this.orchestrator.getActiveSession().id, 5);
+      return {
+        action: 'history_search',
+        output: `Recent turns (${recent.length}); use \`/history search <query>\` to filter.`,
+      };
+    }
+    return { action: 'noop' };
   }
 
   public async renderDashboardFrame(route?: RouteDecision): Promise<string> {
@@ -297,8 +477,9 @@ export class ShellGPTTerminalUI {
     if (!cfg.agents.codex.enabled) this.agentStates.codex = 'disabled';
     if (!cfg.agents.hermes.enabled) this.agentStates.hermes = 'disabled';
 
-    const t = this.theme;
-    const width = Math.max(76, Math.min(110, process.stdout.columns || 90));
+    const t = this.getActiveTheme();
+    const cols = process.stdout.columns || 90;
+    const width = Math.max(36, Math.min(110, cols));
     const hr = `${t.border}${'─'.repeat(width)}${t.reset}`;
 
     const costDisplay =
@@ -307,6 +488,15 @@ export class ShellGPTTerminalUI {
         : dash.estimatedCostUsd > 0
           ? `~$${dash.estimatedCostUsd.toFixed(4)} (estimated)`
           : 'unavailable';
+
+    if (this.displayMode === 'compact' || cols < 64) {
+      return [
+        hr,
+        `${t.headerBg} SHELLGPT (${this.displayMode}) ${t.reset} Brain=${t.accent}${activeRoute.primaryBrain}${t.reset} Model=${t.accent}${activeRoute.activeModel}${t.reset}`,
+        `Mode=${t.accent}${cfg.general.executionMode}${t.reset} | Perms=${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} | Ctx=${contextTokens}/${cfg.memory.maxContextTokens} | Cost=${costDisplay}`,
+        hr,
+      ].join('\n');
+    }
 
     const header = [
       hr,
@@ -330,7 +520,7 @@ export class ShellGPTTerminalUI {
 
     const footer = [
       ` Mode: ${t.accent}${cfg.general.executionMode}${t.reset} ${t.muted}|${t.reset} Permissions: ${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} ${t.muted}|${t.reset} Context: ${contextTokens}/${cfg.memory.maxContextTokens} tok ${t.muted}|${t.reset} Cost: ${costDisplay}`,
-      ` ${t.muted}${this.getKeybindingHint()}${t.reset}`,
+      ` ${t.muted}${this.getKeybindingHint()} | /palette | /display ${this.displayMode}${t.reset}`,
       hr,
     ].join('\n');
 
@@ -370,6 +560,50 @@ export class ShellGPTTerminalUI {
       return { handled: true, shouldExit: true, output: 'Exiting ShellGPT. Session saved.' };
     }
 
+    if (cmd === '/palette' || cmd === '/commands') {
+      const q = parts.slice(1).join(' ').trim();
+      return {
+        handled: true,
+        output: this.palette.formatMarkdown(q || undefined),
+      };
+    }
+
+    if (cmd === '/display' || cmd === '/expand' || cmd === '/collapse') {
+      if (cmd === '/expand') {
+        this.collapsedToolOutputs = false;
+        this.displayMode = 'expanded';
+        return { handled: true, output: 'Switched to expanded display with full tool outputs.' };
+      }
+      if (cmd === '/collapse') {
+        this.collapsedToolOutputs = true;
+        return { handled: true, output: 'Tool outputs set to collapsible preview mode.' };
+      }
+      if (!sub) {
+        return {
+          handled: true,
+          output: `Display mode: ${this.displayMode} (collapsedToolOutputs=${this.collapsedToolOutputs}). Options: compact | expanded | toggle | collapse | expand`,
+        };
+      }
+      if (sub === 'compact' || sub === 'expanded') {
+        this.displayMode = sub;
+        this.collapsedToolOutputs = sub === 'compact';
+        return { handled: true, output: `Switched display mode to "${this.displayMode}".` };
+      }
+      if (sub === 'toggle') {
+        this.displayMode = this.displayMode === 'expanded' ? 'compact' : 'expanded';
+        this.collapsedToolOutputs = this.displayMode === 'compact';
+        return { handled: true, output: `Switched display mode to "${this.displayMode}".` };
+      }
+      if (sub === 'collapse') {
+        this.collapsedToolOutputs = true;
+        return { handled: true, output: 'Tool outputs set to collapsible preview mode.' };
+      }
+      if (sub === 'expand') {
+        this.collapsedToolOutputs = false;
+        return { handled: true, output: 'Tool outputs set to expanded mode.' };
+      }
+    }
+
     if (cmd === '/help') {
       return {
         handled: true,
@@ -383,7 +617,7 @@ export class ShellGPTTerminalUI {
           `- **/tasks** — List persisted tasks in active session`,
           `- **/model [model-id]** — View or switch active model`,
           `- **/provider | /gateway [list | test | priority | fallback]** — Manage Universal Provider Gateway`,
-          `- **/profile [list | add | use | budget | revoke | unrevoke]** — Manage multi-key credential profiles`,
+          `- **/profile [list | add | use | budget | revoke | unrevoke | rotate | remove]** — Manage multi-key credential profiles`,
           `- **/diff [file] | /review [target]** — Show workspace diff or static code/security review`,
           `- **/upstream [status | check] | /secret list** — Inspect pinned upstream snapshot & secret key names`,
           `- **/mcp list | add | remove | enable | disable | test | tools | resources | logs | doctor** — Manage MCP servers`,
@@ -396,7 +630,7 @@ export class ShellGPTTerminalUI {
           `- **/skills | /hooks [trust|untrust|enable|disable <name>] | /plugins | /plugin [inspect|validate|approve|enable|disable|uninstall|install <arg>]**`,
           `- **/compat [scan|validate|diff] | /import <claude|hermes>** — Compatibility diagnostics & dry-run import`,
           `- **/security | /redteam** — Inspect security kernel boundaries, hook trust hashes, and quarantined plugins`,
-          `- **/config | /memory | /status | /doctor | /clear | /compact** — Configuration, SQLite memory, health diagnostics`,
+          `- **/config | /memory [list|save|delete|purge] | /remember <key> <text> | /output-style [name]** — Memory & styles`,
           `- **/checkpoint [label] | /undo | /rewind | /rollback [checkpoint-id]** — Create or restore file checkpoints`,
           `- **/verify [command]** — Run verification pipeline`,
           `- **/dashboard | /usage | /budget** — Show observability, token usage, and credential budgets`,
@@ -478,13 +712,153 @@ export class ShellGPTTerminalUI {
             `# Routing Explanation`,
             `- Selected Mode: ${exp.decision.mode} (${exp.decision.primaryBrain}, model=${exp.decision.activeModel})`,
             `- Reason: ${exp.decision.reason}`,
+            `- Pipeline: ${(exp.providerExplanation.pipelineStages || []).join(' -> ')}`,
             ``,
             exp.providerExplanation.summary,
           ].join('\n'),
         };
       }
+      if (sub === 'strategy') {
+        if (!arg2) {
+          return {
+            handled: true,
+            output: `Current routing strategy: ${this.orchestrator.configManager.get().routing.modelStrategy}\nAvailable: ${RoutingStrategySchema.options.join(', ')}`,
+          };
+        }
+        const parsed = RoutingStrategySchema.safeParse(parts[2]);
+        if (!parsed.success) {
+          return {
+            handled: true,
+            output: `Invalid strategy "${parts[2]}". Choose one of: ${RoutingStrategySchema.options.join(', ')}`,
+          };
+        }
+        this.orchestrator.configManager.update((cfg) => {
+          cfg.routing.modelStrategy = parsed.data;
+        });
+        return { handled: true, output: `Routing strategy set to "${parsed.data}".` };
+      }
+      if (sub === 'priority') {
+        if (!arg2) {
+          return {
+            handled: true,
+            output: `Current provider priority: ${this.orchestrator.configManager.get().routing.providerPriority.join(' -> ')}`,
+          };
+        }
+        const nextOrder = parts.slice(2).join(' ').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+        this.orchestrator.configManager.update((cfg) => {
+          cfg.routing.providerPriority = nextOrder;
+        });
+        return { handled: true, output: `Updated provider priority: ${nextOrder.join(' -> ')}` };
+      }
+      if (sub === 'history') {
+        const persisted = this.orchestrator.memory.getRoutingOutcomes(25);
+        const hist =
+          persisted.length > 0
+            ? persisted.map(
+                (h) =>
+                  `- [${h.timestamp}] ${h.providerId}/${h.model} (task=${h.taskType}, ${h.strategy}): ok=${h.success}, verified=${h.verified}, latency=${h.latencyMs}ms${h.error ? `, error=${h.error}` : ''}`,
+              )
+            : this.orchestrator.providers
+                .getRouteHistory(20)
+                .map(
+                  (h) =>
+                    `- [${h.timestamp}] ${h.providerId}/${h.model} (${h.strategy}): ok=${h.success}, verified=${Boolean(h.verified)}, latency=${h.latencyMs}ms${h.error ? `, error=${h.error}` : ''}`,
+                );
+        return {
+          handled: true,
+          output:
+            hist.length > 0
+              ? hist.join('\n')
+              : 'No live route outcome history recorded in this workspace yet.',
+        };
+      }
+      if (sub === 'stats') {
+        const sqlStats = this.orchestrator.memory.getRoutingStats();
+        const memStats = this.orchestrator.providers.getRoutingStats();
+        return {
+          handled: true,
+          output: [
+            `# Adaptive Routing Statistics`,
+            ...(sqlStats.length > 0
+              ? sqlStats.map(
+                  (s) =>
+                    `- **${s.providerId}/${s.model}** [task=${s.taskType}]: total=${s.totalCount}, ok=${s.successCount}, verified=${s.verifiedCount} (${Math.round(s.verifiedRate * 100)}%), avgLatency=${s.avgLatencyMs}ms`,
+                )
+              : memStats.length > 0
+                ? memStats.map(
+                    (s) =>
+                      `- **${s.key}**: ok=${s.successCount}, fail=${s.failureCount}, verified=${s.verifiedCount}, ewmaLatency=${s.ewmaLatencyMs ?? 'n/a'}ms`,
+                  )
+                : ['- No routing outcome statistics recorded yet.']),
+          ].join('\n'),
+        };
+      }
+      if (sub === 'reset-learning') {
+        const res = this.orchestrator.resetRoutingLearning();
+        return {
+          handled: true,
+          output: `Cleared adaptive routing learning (${res.removedRows} persisted SQLite outcome(s) removed).`,
+        };
+      }
+      if (sub === 'health') {
+        const stats = this.orchestrator.providers.getCandidateHealth();
+        const providerHealth = await this.orchestrator.providers.checkAllHealth();
+        return {
+          handled: true,
+          output: [
+            `# Candidate Routing Health`,
+            ...(stats.length > 0
+              ? stats.map((s) => `- **${s.key}**: ok=${s.successCount}, fail=${s.failureCount}, ewmaLatency=${s.ewmaLatencyMs ?? 'unavailable'}ms`)
+              : ['- No runtime EWMA call metrics recorded yet; displaying endpoint health:']),
+            ...providerHealth.map((p) => `- **${p.providerId}**: healthy=${p.healthy}, auth=${p.authenticated}, latency=${p.latencyMs ?? 'unavailable'}ms — ${p.diagnostic}`),
+          ].join('\n'),
+        };
+      }
       const route = await this.orchestrator.resolveRoute();
       return { handled: true, output: JSON.stringify(route, null, 2) };
+    }
+
+    if (cmd === '/index') {
+      if (!sub || sub === 'status') {
+        const st = this.orchestrator.repoIndex.status();
+        return {
+          handled: true,
+          output: st.exists
+            ? `# Repository Index Status\n- Path: ${st.indexPath}\n- Built At: ${st.builtAt}\n- Files: ${st.fileCount} (stale=${st.staleCount})\n- Languages: ${Object.entries(st.languages).map(([k, v]) => `${k}=${v}`).join(', ')}`
+            : `Repository index not built yet. Run \`/index build\` or \`shellgpt index build\`.`,
+        };
+      }
+      if (sub === 'build' || sub === 'refresh') {
+        const summary = this.orchestrator.repoIndex.build({ force: arg2 === '--force' });
+        return {
+          handled: true,
+          output: `Repository index updated (${summary.fileCount} files: ${summary.indexedCount} indexed, ${summary.reusedCount} reused, ${summary.removedCount} removed in ${summary.durationMs}ms).`,
+        };
+      }
+      if (sub === 'search') {
+        const query = parts.slice(2).join(' ').trim();
+        if (!query) return { handled: true, output: 'Usage: /index search <query>' };
+        const hits = this.orchestrator.repoIndex.search(query, 10);
+        return {
+          handled: true,
+          output:
+            hits.length > 0
+              ? hits
+                  .map(
+                    (h) =>
+                      `- **${h.path}** (score=${h.score}, lang=${h.language}${h.matchedSymbols.length ? `, symbols=${h.matchedSymbols.join(', ')}` : ''})`,
+                  )
+                  .join('\n')
+              : `No indexed files matched "${query}".`,
+        };
+      }
+      if (sub === 'clear') {
+        const removed = this.orchestrator.repoIndex.clear();
+        return {
+          handled: true,
+          output: removed ? 'Cleared local repository index.' : 'No repository index existed.',
+        };
+      }
     }
 
     if (cmd === '/plan') {
@@ -540,16 +914,26 @@ export class ShellGPTTerminalUI {
     }
 
     if (cmd === '/resume') {
-      if (sub) {
-        const sess = this.orchestrator.memory.getSession(parts[1]);
-        if (!sess) return { handled: true, output: `Session "${parts[1]}" not found.` };
-        this.orchestrator.setActiveSession(sess);
-        return { handled: true, output: `Resumed session ${sess.id} ("${sess.title}").` };
-      }
       const sessions = this.orchestrator.memory.listSessions();
+      if (sub) {
+        const numericIdx = /^\d+$/.test(parts[1]) ? Number(parts[1]) - 1 : -1;
+        const matched =
+          numericIdx >= 0 && numericIdx < sessions.length
+            ? sessions[numericIdx]
+            : this.orchestrator.memory.getSession(parts[1]);
+        if (!matched) return { handled: true, output: `Session "${parts[1]}" not found.` };
+        this.orchestrator.setActiveSession(matched);
+        return { handled: true, output: `Resumed session ${matched.id} ("${matched.title}").` };
+      }
       return {
         handled: true,
-        output: sessions.map((s) => `- **${s.id}** | ${s.title} (${s.updatedAt})`).join('\n') || 'No sessions found.',
+        output:
+          sessions
+            .map(
+              (s, idx) =>
+                `[${idx + 1}] **${s.id}** | ${s.title} | brain=\`${s.primaryAgent}\` (${s.updatedAt})`,
+            )
+            .join('\n') || 'No sessions found.',
       };
     }
 
@@ -641,6 +1025,34 @@ export class ShellGPTTerminalUI {
     }
 
     if (cmd === '/agent' || cmd === '/agents') {
+      const compatMode = this.orchestrator.configManager.get().compatibility.mode;
+      const homeDir = path.dirname(this.orchestrator.configManager.getGlobalConfigDir());
+      const customAgents = discoverCustomAgents(this.orchestrator.workspaceDir, homeDir, compatMode);
+
+      if (sub === 'run' && arg2) {
+        const promptText = parts.slice(3).join(' ').trim();
+        if (!promptText) {
+          return { handled: true, output: `Usage: /agent run <name> <prompt>` };
+        }
+        const customDef = customAgents.find((a) => a.name.toLowerCase() === arg2.toLowerCase());
+        if (customDef) {
+          const res = await this.orchestrator.processUserRequest({
+            prompt: promptText,
+            overrideModel: customDef.model,
+            customSystemInstructions: customDef.systemPrompt,
+          });
+          return {
+            handled: true,
+            output: `[Custom Agent: ${customDef.name}]\n${res.responseText}`,
+          };
+        }
+        const res = await this.orchestrator.processUserRequest({
+          prompt: promptText,
+          overrideAgent: arg2.toLowerCase(),
+        });
+        return { handled: true, output: res.responseText };
+      }
+
       const targetArg = sub === 'use' && arg2 ? arg2.toLowerCase() : sub;
       const modelArg = sub === 'use' && arg2 ? parts[3] : arg2;
       if (
@@ -670,14 +1082,19 @@ export class ShellGPTTerminalUI {
       }
 
       const caps = await this.orchestrator.getAgentCapabilities();
+      const lines = caps.map(
+        (c) =>
+          `- **${c.name}** (\`${c.id}\`): installed=${c.installed}, authenticated=${c.authenticated}, healthy=${c.healthy}\n  Runtime: ${c.runtime}\n  Diagnostic: ${c.diagnostic}`,
+      );
+      if (customAgents.length > 0) {
+        lines.push('', '### Custom Agents (.claude/agents & .shellgpt/agents)');
+        for (const ca of customAgents) {
+          lines.push(`- **${ca.name}**${ca.model ? ` (model=${ca.model})` : ''}: ${ca.description}`);
+        }
+      }
       return {
         handled: true,
-        output: caps
-          .map(
-            (c) =>
-              `- **${c.name}** (\`${c.id}\`): installed=${c.installed}, authenticated=${c.authenticated}, healthy=${c.healthy}\n  Runtime: ${c.runtime}\n  Diagnostic: ${c.diagnostic}`,
-          )
-          .join('\n'),
+        output: lines.join('\n'),
       };
     }
 
@@ -699,10 +1116,31 @@ export class ShellGPTTerminalUI {
         const providerId = parts[3];
         const secretRef = parts[4];
         if (!id || !providerId || !secretRef) {
-          return { handled: true, output: 'Usage: /profile add <id> <providerId> <secretRef> [priority] [budgetUsd]' };
+          return {
+            handled: true,
+            output: 'Usage: /profile add <id> <providerId> <secretRef> [priority] [budgetUsd] [--expires <iso>] [--failover]',
+          };
         }
-        const priority = parts[5] ? Number(parts[5]) : 100;
-        const budgetLimitUsd = parts[6] ? Number(parts[6]) : undefined;
+        const rest = parts.slice(5);
+        const numericArgs: string[] = [];
+        let expiresAt: string | undefined;
+        let allowFailover = false;
+        for (let i = 0; i < rest.length; i++) {
+          const tok = rest[i];
+          if (tok === '--failover') {
+            allowFailover = true;
+          } else if (tok === '--expires') {
+            expiresAt = rest[i + 1];
+            i++;
+          } else {
+            numericArgs.push(tok);
+          }
+        }
+        if (expiresAt !== undefined && (!expiresAt || !Number.isFinite(Date.parse(expiresAt)))) {
+          return { handled: true, output: 'Invalid --expires timestamp; expected valid ISO-8601 date.' };
+        }
+        const priority = numericArgs[0] ? Number(numericArgs[0]) : 100;
+        const budgetLimitUsd = numericArgs[1] ? Number(numericArgs[1]) : undefined;
         if (!Number.isFinite(priority) || (budgetLimitUsd !== undefined && !Number.isFinite(budgetLimitUsd))) {
           return { handled: true, output: 'Priority and optional budget must be finite numbers.' };
         }
@@ -716,9 +1154,13 @@ export class ShellGPTTerminalUI {
           priority,
           spentUsd: 0,
           budgetLimitUsd,
-          allowFailover: parts.includes('--failover'),
+          expiresAt,
+          allowFailover,
         });
-        return { handled: true, output: `Added credential profile "${id}" for provider "${providerId}" (secretRef=${secretRef}).` };
+        return {
+          handled: true,
+          output: `Added credential profile "${id}" for provider "${providerId}" (secretRef=${secretRef}${expiresAt ? `, expiresAt=${expiresAt}` : ''}).`,
+        };
       }
       if (sub === 'use' && parts[2]) {
         const profile = cfg.credentialProfiles[parts[2]];
@@ -728,6 +1170,7 @@ export class ShellGPTTerminalUI {
           if (c.providers[profile.providerId]) {
             c.providers[profile.providerId].activeCredentialProfileId = profile.id;
           }
+          c.routing.activeCredentialProfileId = profile.id;
           c.routing.activeProviderId = profile.providerId;
         });
         return { handled: true, output: `Activated credential profile "${profile.id}" for provider "${profile.providerId}".` };
@@ -753,23 +1196,81 @@ export class ShellGPTTerminalUI {
         });
         return { handled: true, output: `Restored credential profile "${parts[2]}".` };
       }
-      return { handled: true, output: 'Usage: /profile <list|add|use|budget|revoke|unrevoke>' };
+      if ((sub === 'remove' || sub === 'rm') && parts[2]) {
+        const ok = this.orchestrator.configManager.removeCredentialProfile(parts[2]);
+        return { handled: true, output: ok ? `Removed credential profile "${parts[2]}".` : `Credential profile "${parts[2]}" not found.` };
+      }
+      if (sub === 'rotate' && parts[2] && parts[3]) {
+        const ok = this.orchestrator.configManager.rotateCredentialProfileSecret(parts[2], parts[3], parts[4]);
+        return {
+          handled: true,
+          output: ok
+            ? `Rotated secret for credential profile "${parts[2]}".`
+            : `Cannot rotate profile "${parts[2]}" (not found or revoked).`,
+        };
+      }
+      return { handled: true, output: 'Usage: /profile <list|add|use|budget|revoke|unrevoke|rotate|remove>' };
     }
 
     if (cmd === '/model') {
-      if (sub) {
+      if (sub === 'auto') {
         this.orchestrator.configManager.update((cfg) => {
-          cfg.routing.activeModel = parts[1];
+          cfg.routing.activeModel = undefined;
+        });
+        return { handled: true, output: 'Cleared manual model pin; automatic model routing enabled.' };
+      }
+      if (sub === 'refresh') {
+        const entries = await this.orchestrator.providers.registry.listModels({ refresh: true });
+        return {
+          handled: true,
+          output:
+            entries.length > 0
+              ? `Refreshed ${entries.length} model catalog entries:\n` +
+                entries.slice(0, 30).map((m) => `- ${m.providerId}/${m.modelId} [${m.verificationStatus}]`).join('\n')
+              : 'No configured or reachable models discovered across providers.',
+        };
+      }
+      if (sub === 'search' && arg2) {
+        await this.orchestrator.providers.registry.listModels();
+        const hits = this.orchestrator.providers.registry.search(parts.slice(2).join(' '));
+        return {
+          handled: true,
+          output:
+            hits.length > 0
+              ? hits.map((m) => `- **${m.providerId}/${m.modelId}** (${m.verificationStatus}): ctx=${m.contextCapacity ?? 'unknown'}, tools=${m.supportsToolCalling}`).join('\n')
+              : `No models matched "${parts.slice(2).join(' ')}".`,
+        };
+      }
+      if (sub === 'info' && arg2) {
+        await this.orchestrator.providers.registry.listModels();
+        const info = this.orchestrator.providers.registry.getInfo(parts[2]);
+        return {
+          handled: true,
+          output: info ? JSON.stringify(info, null, 2) : `Model "${parts[2]}" not found in registry.`,
+        };
+      }
+      if (sub && sub !== 'list') {
+        const chosen = sub === 'use' && parts[2] ? parts[2] : parts[1];
+        this.orchestrator.configManager.update((cfg) => {
+          cfg.routing.activeModel = chosen;
         });
         return {
           handled: true,
-          output: `Active model set to "${parts[1]}".`,
+          output: `Active model set to "${chosen}".`,
         };
       }
-      const route = await this.orchestrator.resolveRoute();
+      const [route, catalog] = await Promise.all([
+        this.orchestrator.resolveRoute(),
+        this.orchestrator.providers.registry.listModels(),
+      ]);
       return {
         handled: true,
-        output: `Active model: ${route.activeModel} (Primary brain: ${route.primaryBrain})`,
+        output: [
+          `Active model: ${route.activeModel} (Primary brain: ${route.primaryBrain})`,
+          ...(catalog.length > 0
+            ? ['', `Catalog (${catalog.length} entries):`, ...catalog.slice(0, 20).map((m) => `- ${m.providerId}/${m.modelId} [${m.verificationStatus}]`)]
+            : []),
+        ].join('\n'),
       };
     }
 
@@ -1056,6 +1557,46 @@ export class ShellGPTTerminalUI {
       };
     }
 
+    if (cmd === '/remember') {
+      const rest = parts.slice(1).join(' ').trim();
+      if (!rest) {
+        return { handled: true, output: 'Usage: /remember <key> <fact> OR /remember <fact>' };
+      }
+      const key =
+        parts.length >= 3 && /^[a-zA-Z0-9._:-]+$/.test(parts[1])
+          ? parts[1]
+          : `mem_${rest.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`;
+      const content = parts.length >= 3 && key === parts[1] ? parts.slice(2).join(' ') : rest;
+      this.orchestrator.memory.saveProjectMemory(key, content, ['remember']);
+      return { handled: true, output: `Remembered project memory "${key}": ${content}` };
+    }
+
+    if (cmd === '/output-style') {
+      const compatMode = this.orchestrator.configManager.get().compatibility.mode;
+      const homeDir = path.dirname(this.orchestrator.configManager.getGlobalConfigDir());
+      const customStyles = discoverOutputStyles(this.orchestrator.workspaceDir, homeDir, compatMode);
+      const targetStyle = sub === 'use' ? arg2 : sub;
+      if (targetStyle && targetStyle !== 'list') {
+        const existsBuiltin = Boolean(BUILTIN_OUTPUT_STYLES[targetStyle.toLowerCase()]);
+        const existsCustom = customStyles.some((s) => s.name.toLowerCase() === targetStyle.toLowerCase());
+        if (!existsBuiltin && !existsCustom) {
+          return { handled: true, output: `Output style "${targetStyle}" not found.` };
+        }
+        this.orchestrator.configManager.update((cfg) => {
+          cfg.general.outputStyle = targetStyle.toLowerCase();
+        });
+        return { handled: true, output: `Active output style set to "${targetStyle.toLowerCase()}".` };
+      }
+      const active = this.orchestrator.configManager.get().general.outputStyle;
+      const builtinLines = Object.entries(BUILTIN_OUTPUT_STYLES).map(
+        ([name, meta]) => `- **${name}**${name === active ? ' (active)' : ''}: ${meta.description}`,
+      );
+      const customLines = customStyles.map(
+        (s) => `- **${s.name}**${s.name === active ? ' (active)' : ''} [custom]: ${s.description}`,
+      );
+      return { handled: true, output: [...builtinLines, ...customLines].join('\n') };
+    }
+
     if (cmd === '/memory') {
       if (sub === 'purge') {
         const purged = this.orchestrator.memory.purgeExpiredSessions(
@@ -1063,16 +1604,280 @@ export class ShellGPTTerminalUI {
         );
         return { handled: true, output: `Purged ${purged} expired session(s).` };
       }
+      if (sub === 'list') {
+        const entries = this.orchestrator.memory.getProjectMemories();
+        return {
+          handled: true,
+          output: entries.length > 0
+            ? entries.map((m) => `- **${m.key}**: ${m.content} (${m.updatedAt})`).join('\n')
+            : 'No persistent project memories saved.',
+        };
+      }
+      if (sub === 'save' && arg2 && parts.length >= 4) {
+        const content = parts.slice(3).join(' ');
+        this.orchestrator.memory.saveProjectMemory(parts[2], content, ['manual']);
+        return { handled: true, output: `Saved project memory "${parts[2]}".` };
+      }
+      if ((sub === 'delete' || sub === 'rm') && arg2) {
+        const ok = this.orchestrator.memory.deleteProjectMemory(parts[2]);
+        return {
+          handled: true,
+          output: ok ? `Deleted project memory "${parts[2]}".` : `Project memory "${parts[2]}" not found.`,
+        };
+      }
       const stats = this.orchestrator.memory.getMemoryStats();
-      return { handled: true, output: JSON.stringify(stats, null, 2) };
+      return {
+        handled: true,
+        output: JSON.stringify(
+          { ...stats, projectMemoriesCount: this.orchestrator.memory.getProjectMemories().length },
+          null,
+          2,
+        ),
+      };
     }
 
-    if (cmd === '/skills') {
+    if (cmd === '/skills' || cmd === '/skill') {
+      if (sub === 'pending') {
+        const pending = this.orchestrator.skills.listPendingLearnedSkills();
+        return {
+          handled: true,
+          output: pending.length > 0
+            ? pending
+                .map(
+                  (p) =>
+                    `- **${p.name}** [${p.status}, security=${p.securityReviewStatus}] (${p.filePath})`,
+                )
+                .join('\n')
+            : 'No pending learned skills awaiting review.',
+        };
+      }
+      if (sub === 'review' && arg2) {
+        const notes = parts.slice(3).join(' ') || undefined;
+        const rev = this.orchestrator.skills.reviewLearnedSkill(parts[2], notes);
+        return {
+          handled: true,
+          output: rev
+            ? `Reviewed learned skill "${rev.name}" (status=${rev.status}, security=${rev.securityReviewStatus}). Approve with \`/skills approve ${rev.name}\`.`
+            : `Pending skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'edit' && arg2) {
+        const instr = parts.slice(3).join(' ').trim();
+        if (!instr) return { handled: true, output: 'Usage: /skills edit <name> <new-instructions>' };
+        const edited = this.orchestrator.skills.editLearnedSkill(parts[2], { instructions: instr });
+        return {
+          handled: true,
+          output: edited
+            ? `Updated pending skill "${edited.name}" (reset to status=${edited.status}, review required).`
+            : `Pending skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'reject' && arg2) {
+        const reason = parts.slice(3).join(' ') || 'Rejected';
+        const ok = this.orchestrator.skills.rejectLearnedSkill(parts[2], reason);
+        return {
+          handled: true,
+          output: ok
+            ? `Rejected and removed pending skill "${parts[2]}".`
+            : `Pending skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'approve' && arg2) {
+        const def = this.orchestrator.skills.approveLearnedSkill(parts[2]);
+        return {
+          handled: true,
+          output: def ? `Approved and enabled learned skill "${def.name}".` : `Pending skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'disable' && arg2) {
+        const ok = this.orchestrator.skills.disableLearnedSkill(parts[2]);
+        return {
+          handled: true,
+          output: ok ? `Disabled skill "${parts[2]}".` : `Skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'delete' && arg2) {
+        const ok = this.orchestrator.skills.deleteLearnedSkill(parts[2]);
+        return {
+          handled: true,
+          output: ok ? `Deleted learned skill "${parts[2]}".` : `Learned skill "${parts[2]}" not found.`,
+        };
+      }
+      if (sub === 'run' && arg2) {
+        const rawArgs = parts.slice(3).join(' ');
+        const loaded = this.orchestrator.skills.loadSkillContent(parts[2], rawArgs);
+        return {
+          handled: true,
+          output: loaded
+            ? `# Skill: ${loaded.skill.name}\n\n${loaded.renderedContent}`
+            : `Skill "${parts[2]}" not found or disabled.`,
+        };
+      }
+      if ((sub === 'create' || sub === 'learn') && arg2) {
+        const rest = parts.slice(2).join(' ');
+        const [namePart, ...bodyParts] = rest.split('|');
+        const name = namePart.trim();
+        const body = bodyParts.join('|').trim() || `Perform ${name} workflow carefully.`;
+        if (sub === 'learn') {
+          const prop = this.orchestrator.skills.proposeLearnedSkill({
+            name,
+            description: `Learned skill: ${name}`,
+            instructions: body,
+            sourceTask: 'tui-skill-learn',
+          });
+          return {
+            handled: true,
+            output: `Proposed reviewable skill "${prop.name}" at ${prop.pendingPath} (status=${prop.status}). Review with \`/skills review ${prop.name}\` or approve with \`/skills approve ${prop.name}\`.`,
+          };
+        }
+        const created = this.orchestrator.skills.installLocalSkill({
+          name,
+          description: `Workspace skill: ${name}`,
+          instructions: body,
+        });
+        return { handled: true, output: `Created workspace skill "${created.name}" at ${created.filePath}.` };
+      }
       const skills = this.orchestrator.skills.listSkills();
       return {
         handled: true,
         output: `Loaded ${skills.length} skills:\n` +
           skills.map((s) => `- **${s.name}** (${s.namespace}): ${s.description}`).join('\n'),
+      };
+    }
+
+    if (cmd === '/history') {
+      const q = sub === 'search' ? parts.slice(2).join(' ') : parts.slice(1).join(' ');
+      const items = q
+        ? this.orchestrator.memory.searchHistory(q)
+        : this.orchestrator.memory.getMessages(this.orchestrator.getActiveSession().id, 20);
+      return {
+        handled: true,
+        output: items.length > 0
+          ? items.map((m) => `- [${m.createdAt}] (${m.role}) ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`).join('\n')
+          : 'No matching prompt history found.',
+      };
+    }
+
+    if (cmd === '/context') {
+      const cfg = this.orchestrator.configManager.get();
+      const env = this.orchestrator.contextEngine.buildEnvelope({
+        sessionId: this.orchestrator.getActiveSession().id,
+        objective: 'Inspect active context budget',
+        maxContextTokens: cfg.memory.maxContextTokens,
+      });
+      return {
+        handled: true,
+        output: JSON.stringify({
+          sessionId: env.sessionId,
+          estimatedTokens: env.tokenBudget.estimatedTokens,
+          maxTokens: env.tokenBudget.maxTokens,
+          truncatedSections: env.tokenBudget.truncatedSections,
+          relevantFiles: env.relevantFiles.map((f) => f.path),
+          projectMemories: env.projectMemories.length,
+          gitBranch: env.gitState.branch,
+        }, null, 2),
+      };
+    }
+
+    if (cmd === '/toolset') {
+      if (!sub) {
+        return {
+          handled: true,
+          output: `Active toolset: ${this.orchestrator.getActiveToolset()}\nAvailable: ${Object.values(BUILTIN_TOOLSETS).map((t) => `${t.name} (${t.tools.length} tools)`).join(', ')}`,
+        };
+      }
+      if (!(sub in BUILTIN_TOOLSETS)) {
+        return {
+          handled: true,
+          output: `Unknown toolset "${sub}". Choose: ${Object.keys(BUILTIN_TOOLSETS).join(', ')}`,
+        };
+      }
+      this.orchestrator.setActiveToolset(sub as ToolsetProfileName);
+      return { handled: true, output: `Active toolset set to "${sub}".` };
+    }
+
+    if (cmd === '/schedule') {
+      if (sub === 'create' && arg2 && parts[3]) {
+        const name = parts[2];
+        const cron = parts[3];
+        const promptText = parts.slice(4).join(' ') || 'Run scheduled workspace check';
+        const created = this.orchestrator.schedules.createTask({ name, cron, prompt: promptText });
+        return {
+          handled: true,
+          output: `Created disabled schedule ${created.id} (${created.name}, cron="${created.cron}"). Approve explicitly via \`/schedule approve ${created.id}\`.`,
+        };
+      }
+      if (sub === 'approve' && arg2) {
+        const ok = this.orchestrator.schedules.approveAndEnable(parts[2]);
+        return { handled: true, output: ok ? `Approved and enabled schedule ${parts[2]}.` : `Schedule "${parts[2]}" not found.` };
+      }
+      if (sub === 'disable' && arg2) {
+        const ok = this.orchestrator.schedules.disable(parts[2]);
+        return { handled: true, output: ok ? `Disabled schedule ${parts[2]}.` : `Schedule "${parts[2]}" not found.` };
+      }
+      const list = this.orchestrator.schedules.listTasks();
+      return {
+        handled: true,
+        output: list.length > 0
+          ? list.map((s) => `- **${s.id}** (${s.name}): cron="${s.cron}", enabled=${s.enabled}, approved=${s.approved}`).join('\n')
+          : 'No scheduled tasks configured (scheduler disabled by default until approved tasks exist).',
+      };
+    }
+
+    if (cmd === '/team') {
+      if (sub === 'status') {
+        return { handled: true, output: JSON.stringify(this.orchestrator.getTeamStatus(), null, 2) };
+      }
+      if (sub === 'roles') {
+        return { handled: true, output: JSON.stringify(this.orchestrator.listTeamRoles(), null, 2) };
+      }
+      if (sub === 'pause') {
+        return { handled: true, output: JSON.stringify(this.orchestrator.pauseTeamDispatch(), null, 2) };
+      }
+      if (sub === 'resume') {
+        return { handled: true, output: JSON.stringify(this.orchestrator.resumeTeamDispatch(), null, 2) };
+      }
+      if (sub === 'cancel') {
+        const cancelled = this.orchestrator.cancelTeamRun();
+        return {
+          handled: true,
+          output: cancelled ? 'Cancelled active autonomous team workflow.' : 'No active team workflow running.',
+        };
+      }
+      if (sub === 'reprioritize' && arg2 && parts[3]) {
+        const prio = Number(parts[3]);
+        const ok = Number.isFinite(prio) && this.orchestrator.reprioritizeTeamTask(parts[2], prio);
+        return {
+          handled: true,
+          output: ok
+            ? `Updated priority of pending task ${parts[2]} to ${prio}.`
+            : `Unable to reprioritize task ${parts[2]} (must be pending and priority numeric).`,
+        };
+      }
+      if (sub === 'modify' && arg2 && parts[3]) {
+        const nextObj = parts.slice(3).join(' ').trim();
+        const ok = this.orchestrator.modifyTeamTask(parts[2], nextObj);
+        return {
+          handled: true,
+          output: ok
+            ? `Updated objective of pending task ${parts[2]}.`
+            : `Unable to modify pending task ${parts[2]}.`,
+        };
+      }
+      const modeCandidates: TeamExecutionMode[] = ['solo', 'pair', 'full', 'review', 'redteam', 'auto'];
+      const hasExplicitMode = sub && modeCandidates.includes(sub as TeamExecutionMode);
+      const teamMode = hasExplicitMode ? (sub as TeamExecutionMode) : 'auto';
+      const objective = (hasExplicitMode ? parts.slice(2) : parts.slice(1)).join(' ').trim();
+      if (!objective) {
+        return {
+          handled: true,
+          output: 'Usage: /team [solo|pair|full|review|redteam|auto] <objective> | /team <status|roles|pause|resume|reprioritize|modify|cancel>',
+        };
+      }
+      const teamRes = await this.orchestrator.runAutonomousTeam(objective, { teamMode });
+      return {
+        handled: true,
+        output: JSON.stringify(teamRes, null, 2),
       };
     }
 
@@ -1112,6 +1917,17 @@ export class ShellGPTTerminalUI {
     }
 
     if (cmd === '/plugins' || cmd === '/plugin') {
+      if (sub === 'marketplace') {
+        const compatMode = this.orchestrator.configManager.get().compatibility.mode;
+        const homeDir = path.dirname(this.orchestrator.configManager.getGlobalConfigDir());
+        const entries = discoverMarketplacePlugins(this.orchestrator.workspaceDir, homeDir, compatMode);
+        return {
+          handled: true,
+          output: entries.length > 0
+            ? entries.map((e) => `- **${e.name}**${e.version ? ` v${e.version}` : ''}${e.category ? ` [${e.category}]` : ''}: ${e.description || 'No description'} (${e.catalogSource})`).join('\n')
+            : 'No marketplace plugins found.',
+        };
+      }
       if (sub === 'inspect' && arg2) {
         const p = this.orchestrator.plugins.inspectPlugin(parts[2]);
         return { handled: true, output: p ? JSON.stringify(p, null, 2) : `Plugin "${parts[2]}" not found.` };
@@ -1246,6 +2062,40 @@ export class ShellGPTTerminalUI {
       }
     }
 
+    if (cmd === '/logs') {
+      const filter = sub && sub !== 'all' ? sub : undefined;
+      const entries = this.orchestrator.telemetry.getRecentLogs(50, filter);
+      return {
+        handled: true,
+        output:
+          entries.length > 0
+            ? entries.map((l) => `[${l.timestamp}] [${l.level}] [${l.component}] ${l.message}`).join('\n')
+            : `No telemetry logs found${filter ? ` for component "${filter}"` : ''}.`,
+      };
+    }
+
+    if (cmd === '/diagnostics') {
+      if (!sub || sub === 'export') {
+        const exp = await this.orchestrator.exportRedactedDiagnostics(arg2);
+        return {
+          handled: true,
+          output: `Exported redacted diagnostics bundle to ${exp.outPath} (excluded sensitive patterns: ${exp.excludedSensitiveArtifacts.join(', ')}).`,
+        };
+      }
+      return { handled: true, output: 'Usage: /diagnostics export [outPath]' };
+    }
+
+    if (cmd === '/benchmark') {
+      const cat = (sub || 'all') as BenchmarkCategory;
+      const report = await runBenchmarks({ category: ['all', 'startup', 'routing', 'tools'].includes(cat) ? cat : 'all' });
+      return {
+        handled: true,
+        output: report.metrics
+          .map((m) => `- **${m.name}** (${m.category}): avg=${m.avgMs}ms, min=${m.minMs}ms, max=${m.maxMs}ms`)
+          .join('\n'),
+      };
+    }
+
     if (cmd === '/dashboard' || cmd === '/usage' || cmd === '/budget') {
       if (cmd === '/budget' && sub === 'set' && parts[2] && parts[3]) {
         return this.handleSlashCommand(`/profile budget ${parts[2]} ${parts[3]}`);
@@ -1287,9 +2137,29 @@ export class ShellGPTTerminalUI {
       return { handled: true, output: `Unknown theme "${sub}". Options: dark, light, custom, accessible.` };
     }
 
+    // Custom Markdown slash commands from .shellgpt/commands/*.md or .claude/commands/*.md
+    const compatMode = this.orchestrator.configManager.get().compatibility.mode;
+    const homeDir = path.dirname(this.orchestrator.configManager.getGlobalConfigDir());
+    const customCmdName = cmd.slice(1);
+    const customCmd = discoverCustomCommands(
+      this.orchestrator.workspaceDir,
+      homeDir,
+      compatMode,
+    ).find((c) => c.name.toLowerCase() === customCmdName);
+    if (customCmd) {
+      const expanded = expandCustomCommandPrompt(customCmd, parts.slice(1).join(' '));
+      const res = await this.orchestrator.processUserRequest({
+        prompt: expanded,
+        overrideModel: customCmd.model,
+      });
+      return { handled: true, output: res.responseText };
+    }
+
+    const stylesCount = discoverOutputStyles(this.orchestrator.workspaceDir, homeDir, compatMode).length;
+    const customAgentsCount = discoverCustomAgents(this.orchestrator.workspaceDir, homeDir, compatMode).length;
     return {
       handled: true,
-      output: `Unknown slash command "${cmd}". Type /help for available commands.`,
+      output: `Unknown slash command "${cmd}". Type /help for available commands (custom agents=${customAgentsCount}, styles=${stylesCount}).`,
     };
   }
 
@@ -1327,12 +2197,16 @@ export class ShellGPTTerminalUI {
     const rl = readline.createInterface({
       input: process.stdin,
       output: process.stdout,
-      prompt: `${this.theme.accent}shellgpt>${this.theme.reset} `,
-      completer: (line: string) => {
-        const hits = SLASH_COMMANDS.filter((c) => c.startsWith(line));
-        return [hits.length ? hits : SLASH_COMMANDS, line];
-      },
+      prompt: `${this.getActiveTheme().accent}shellgpt>${this.getActiveTheme().reset} `,
+      completer: (line: string) => this.getCompletions(line),
     });
+
+    const onResize = () => {
+      if (process.stdout.isTTY) {
+        rl.prompt(true);
+      }
+    };
+    process.stdout.on('resize', onResize);
 
     if (process.stdin.isTTY) {
       this.orchestrator.permissions.setApprovalCallback(async (req) => {
@@ -1422,6 +2296,16 @@ export class ShellGPTTerminalUI {
         else this.agentStates.antigravity = 'running';
 
         let streamed = false;
+        const onLiveAgentEvent = (ev: { type?: string; agentId?: string; subagentId?: string; toolName?: string }) => {
+          if (ev.type === 'agent.tool.started' && ev.toolName) {
+            process.stdout.write(`\n${this.theme.muted}  [tool] Running ${ev.toolName}...${this.theme.reset}\n`);
+          } else if (ev.type === 'agent.subagent.dispatched' && ev.subagentId) {
+            process.stdout.write(`\n${this.theme.accent}  [delegate] Dispatched subtask to ${ev.subagentId}${this.theme.reset}\n`);
+          } else if (ev.type === 'agent.subagent.completed' && ev.subagentId) {
+            process.stdout.write(`${this.theme.success}  [delegate] Subagent ${ev.subagentId} completed${this.theme.reset}\n`);
+          }
+        };
+        this.orchestrator.on('agent.event', onLiveAgentEvent);
         try {
           const turnRes = await this.orchestrator.processUserRequest({
             prompt: expandedPrompt,
@@ -1443,6 +2327,7 @@ export class ShellGPTTerminalUI {
             console.log('\n' + renderTerminalMarkdown(turnRes.responseText, this.theme) + '\n');
           }
         } finally {
+          this.orchestrator.off('agent.event', onLiveAgentEvent);
           this.activeTurnAbort = undefined;
           this.agentStates.antigravity = 'idle';
           this.agentStates.codex = 'idle';
@@ -1451,6 +2336,7 @@ export class ShellGPTTerminalUI {
         rl.prompt();
       }
     } finally {
+      process.stdout.off('resize', onResize);
       this.orchestrator.permissions.setApprovalCallback(undefined);
       await this.orchestrator.shutdown();
     }

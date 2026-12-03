@@ -6,7 +6,7 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "shellgpt": "./bin/shellgpt"
+    "shellgpt": "./bin/bootstrap.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -24,6 +24,7 @@
     "test:e2e": "node --no-warnings --test tests/e2e/*.test.ts",
     "test:security": "node --no-warnings --test tests/security/*.test.ts",
     "test:compatibility": "node --no-warnings --test tests/compatibility/*.test.ts",
+    "test:live": "node --no-warnings --test tests/live/*.test.ts",
     "test:python": "python3 -m unittest discover -s tests -v",
     "test:all": "npm run test && npm run test:python",
     "doctor": "node --no-warnings ./apps/cli/src/index.ts doctor",

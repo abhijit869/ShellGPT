@@ -44,6 +44,15 @@ export type ApprovalPromptCallback = (
   request: PermissionRequest,
 ) => Promise<{ approved: boolean; remember?: boolean; reason?: string }>;
 
+export type AuditPersistCallback = (entry: {
+  requestId: string;
+  actor: string;
+  category: ActionCategory;
+  target: string;
+  decision: 'allow' | 'deny' | 'ask';
+  reason: string;
+}) => void;
+
 const PROTECTED_FILE_PATTERNS = [
   /(?:^|\/)\.env(?:\.(?!example$|sample$|template$)[a-z0-9_.-]+)?$/i,
   /(?:^|\/)\.shellgpt\/secrets\.enc$/i,
@@ -162,6 +171,7 @@ export class PermissionEngine {
   private readonly approvedCache: Set<string> = new Set();
   private readonly auditLog: PermissionDecision[] = [];
   private approvalCallback?: ApprovalPromptCallback;
+  private auditPersistCallback?: AuditPersistCallback;
   private networkPolicy: NetworkPolicy = 'allow';
   private allowedNetworkHosts = new Set<string>(['127.0.0.1', 'localhost']);
 
@@ -204,8 +214,20 @@ export class PermissionEngine {
     if (this.networkPolicy === 'deny') return false;
     try {
       const host = urlOrHost.includes('://')
-        ? new URL(urlOrHost).hostname.toLowerCase()
-        : urlOrHost.split(':')[0].toLowerCase();
+        ? new URL(urlOrHost).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+        : urlOrHost.split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');
+      return this.allowedNetworkHosts.has(host);
+    } catch {
+      return false;
+    }
+  }
+
+  public isHostExplicitlyAllowlisted(urlOrHost: string): boolean {
+    if (this.networkPolicy !== 'allowlist') return false;
+    try {
+      const host = urlOrHost.includes('://')
+        ? new URL(urlOrHost).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+        : urlOrHost.split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');
       return this.allowedNetworkHosts.has(host);
     } catch {
       return false;
@@ -214,6 +236,38 @@ export class PermissionEngine {
 
   public setApprovalCallback(cb: ApprovalPromptCallback | undefined): void {
     this.approvalCallback = cb;
+  }
+
+  public setAuditPersistCallback(cb: AuditPersistCallback | undefined): void {
+    this.auditPersistCallback = cb;
+  }
+
+  private recordDecision(
+    request: PermissionRequest,
+    data: Omit<PermissionDecision, 'requestId' | 'timestamp'>,
+  ): PermissionDecision {
+    const decision: PermissionDecision = {
+      requestId: request.id,
+      allowed: data.allowed,
+      decision: data.decision,
+      reason: data.reason,
+      decidedBy: data.decidedBy,
+      timestamp: new Date().toISOString(),
+    };
+    this.auditLog.push(decision);
+    try {
+      this.auditPersistCallback?.({
+        requestId: request.id,
+        actor: request.actor,
+        category: request.category,
+        target: request.target,
+        decision: decision.decision,
+        reason: decision.reason,
+      });
+    } catch {
+      // Do not fail permission evaluation if telemetry/memory sink throws
+    }
+    return decision;
   }
 
   public addAllowedDirectory(dirPath: string): void {
@@ -444,8 +498,6 @@ export class PermissionEngine {
   }
 
   public async checkPermission(request: PermissionRequest): Promise<PermissionDecision> {
-    const now = new Date().toISOString();
-
     // 1. Enforce workspace boundary for file operations
     if (
       request.category === 'read_file' ||
@@ -453,72 +505,52 @@ export class PermissionEngine {
       request.category === 'delete_file'
     ) {
       if (!this.isPathWithinWorkspace(request.target)) {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: false,
           decision: 'deny',
           reason: `Target path "${request.target}" is outside the workspace boundary or traverses an unsafe path.`,
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
 
       if (this.isPathProtected(request.target)) {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: false,
           decision: 'deny',
           reason: `Target path "${request.target}" is a protected file.`,
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
     }
 
     // 2. Always allow safe reads inside workspace
     if (request.category === 'read_file' || request.category === 'git_read') {
-      const decision: PermissionDecision = {
-        requestId: request.id,
+      return this.recordDecision(request, {
         allowed: true,
         decision: 'allow',
         reason: 'Read operation within approved workspace.',
         decidedBy: 'policy',
-        timestamp: now,
-      };
-      this.auditLog.push(decision);
-      return decision;
+      });
     }
 
     // 3. Read-only mode blocks all mutations and critical commands
     if (this.mode === 'read-only') {
-      const decision: PermissionDecision = {
-        requestId: request.id,
+      return this.recordDecision(request, {
         allowed: false,
         decision: 'deny',
         reason: `Operation "${request.category}" is blocked in read-only permission mode.`,
         decidedBy: 'policy',
-        timestamp: now,
-      };
-      this.auditLog.push(decision);
-      return decision;
+      });
     }
 
     // 4. Network policy enforcement
     if (request.category === 'network_request' && !this.isNetworkHostAllowed(request.target)) {
-      const decision: PermissionDecision = {
-        requestId: request.id,
+      return this.recordDecision(request, {
         allowed: false,
         decision: 'deny',
         reason: `Network access to "${request.target}" is blocked by network policy (${this.networkPolicy}).`,
         decidedBy: 'policy',
-        timestamp: now,
-      };
-      this.auditLog.push(decision);
-      return decision;
+      });
     }
 
     // 5. Critical risk operations ALWAYS require explicit user approval regardless of mode
@@ -540,31 +572,23 @@ export class PermissionEngine {
     // 6. Evaluate based on active mode
     if (this.mode === 'sandbox') {
       if (request.category === 'network_request') {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: false,
           decision: 'deny',
           reason: 'Network requests are blocked in sandbox mode.',
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
       if (request.riskLevel === 'high') {
         return this.promptOrDeny(request, 'High-risk operation in sandbox mode requires approval.');
       }
       if (request.category === 'write_file' || request.category === 'git_write') {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: true,
           decision: 'allow',
           reason: 'Approved within sandbox workspace boundary.',
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
     }
 
@@ -574,47 +598,35 @@ export class PermissionEngine {
         request.category === 'git_write' ||
         (request.category === 'mcp_tool' && request.riskLevel === 'low')
       ) {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: true,
           decision: 'allow',
           reason: 'Approved by workspace-write permission mode.',
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
     }
 
     if (this.mode === 'trusted-automation') {
       if (request.riskLevel === 'low' || request.riskLevel === 'medium') {
-        const decision: PermissionDecision = {
-          requestId: request.id,
+        return this.recordDecision(request, {
           allowed: true,
           decision: 'allow',
           reason: 'Approved within trusted-automation project boundaries.',
           decidedBy: 'policy',
-          timestamp: now,
-        };
-        this.auditLog.push(decision);
-        return decision;
+        });
       }
     }
 
     // Check cached session approvals for 'ask' mode
     const cacheKey = `${request.category}:${request.target}`;
     if (this.approvedCache.has(cacheKey)) {
-      const decision: PermissionDecision = {
-        requestId: request.id,
+      return this.recordDecision(request, {
         allowed: true,
         decision: 'allow',
         reason: 'Previously approved in current session.',
         decidedBy: 'user',
-        timestamp: now,
-      };
-      this.auditLog.push(decision);
-      return decision;
+      });
     }
 
     return this.promptOrDeny(request, `Requires user approval in "${this.mode}" mode.`);
@@ -624,34 +636,25 @@ export class PermissionEngine {
     request: PermissionRequest,
     defaultReason: string,
   ): Promise<PermissionDecision> {
-    const now = new Date().toISOString();
     if (this.approvalCallback) {
       const res = await this.approvalCallback(request);
       if (res.approved && res.remember) {
         this.approvedCache.add(`${request.category}:${request.target}`);
       }
-      const decision: PermissionDecision = {
-        requestId: request.id,
+      return this.recordDecision(request, {
         allowed: res.approved,
         decision: res.approved ? 'allow' : 'deny',
         reason: res.reason || (res.approved ? 'Approved by user.' : 'Denied by user.'),
         decidedBy: 'user',
-        timestamp: now,
-      };
-      this.auditLog.push(decision);
-      return decision;
+      });
     }
 
-    const decision: PermissionDecision = {
-      requestId: request.id,
+    return this.recordDecision(request, {
       allowed: false,
       decision: 'ask',
       reason: redactSecrets(defaultReason),
       decidedBy: 'policy',
-      timestamp: now,
-    };
-    this.auditLog.push(decision);
-    return decision;
+    });
   }
 
   public getAuditLog(): PermissionDecision[] {

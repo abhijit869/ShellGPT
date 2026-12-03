@@ -1,5 +1,16 @@
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { EventEmitter } from 'node:events';
+import {
+  CanonicalContextEngine,
+  type CanonicalContextEnvelope,
+} from './context-engine.ts';
+import { resolveOutputStyleInstructions } from '../../claude-compat/src/index.ts';
+export * from './context-engine.ts';
+export * from './benchmark.ts';
+export * from './live-verify.ts';
+export type { TeamExecutionMode, TeamControlSnapshot } from '@shellgpt/agents';
 import {
   ConfigManager,
   type ExecutionMode,
@@ -16,24 +27,47 @@ import {
   type SessionRecord,
   type NeutralContextTransferSummary,
   type TaskPlanStep,
+  type PersistedTaskRecord,
+  type PersistedTaskState,
 } from '@shellgpt/memory';
-import { CodingToolkit, NATIVE_TOOL_SCHEMAS } from '@shellgpt/tools';
+import { CodingToolkit, NATIVE_TOOL_SCHEMAS, RepoIndex } from '@shellgpt/tools';
 import { McpManager } from '@shellgpt/mcp';
 import { ReaIntegration } from '@shellgpt/rea';
 import { ProviderGateway, type ModelProvider, type ChatMessage } from '@shellgpt/providers';
-import type { RoutingExplanation } from '@shellgpt/router';
+import {
+  classifyPromptTaskType,
+  RoutingStrategySchema,
+  type RoutingExplanation,
+  type RoutingTaskType,
+  type DataClassification,
+} from '@shellgpt/router';
 import { AntigravityAdapter } from '@shellgpt/adapters-antigravity';
 import { CodexAdapter } from '@shellgpt/adapters-codex';
 import { ClaudeAdapter } from '@shellgpt/adapters-claude';
 import { HermesAdapter } from '@shellgpt/adapters-hermes';
-import { HermesCompatibilityBridge } from '@shellgpt/hermes-bridge';
+import {
+  HermesCompatibilityBridge,
+  BUILTIN_TOOLSETS,
+  ScheduleManager,
+  MessagingGatewayRegistry,
+  type ToolsetProfileName,
+} from '@shellgpt/hermes-bridge';
 import { ShellGPTMcpServer } from '@shellgpt/mcp-server';
 import {
   InstructionBridge,
   ParallelTaskScheduler,
   DelegationSafetyGuard,
+  RuntimeCapabilityRegistry,
+  SetupManager,
+  AgentTeamCoordinator,
+  type AgentTeamSpec,
+  type AgentTeamResult,
+  type TeamExecutionMode,
+  type TeamControlSnapshot,
+  TEAM_ROLE_ALIASES,
   DELEGATE_TO_AGENT_TOOL_DEFINITION,
   BUILTIN_WORKER_ROLES,
+  type SupportedRuntimeId,
   type WorkerRoleName,
   type CanonicalTaskEnvelope,
   type TaskExecutionOutcome,
@@ -116,6 +150,9 @@ export interface SelfHealingReport {
   fixedAndVerified: boolean;
   verificationEvidence: string;
   actionsTaken: string[];
+  repairPlan?: string[];
+  approvalRequired?: boolean;
+  approvalGranted?: boolean;
 }
 
 export interface OrchestrationResponse {
@@ -223,6 +260,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
   public readonly permissions: PermissionEngine;
   public readonly memory: MemoryManager;
   public readonly toolkit: CodingToolkit;
+  public readonly repoIndex: RepoIndex;
   public readonly mcp: McpManager;
   public readonly rea: ReaIntegration;
   public readonly providers: ProviderGateway;
@@ -238,7 +276,16 @@ export class ShellGPTOrchestrator extends EventEmitter {
   public readonly plugins: PluginManager;
   public readonly scheduler: ParallelTaskScheduler;
   public readonly delegationSafety: DelegationSafetyGuard;
+  public readonly runtimeRegistry: RuntimeCapabilityRegistry;
+  public readonly setupManager: SetupManager;
+  public readonly contextEngine: CanonicalContextEngine;
+  public readonly teamCoordinator: AgentTeamCoordinator;
+  public readonly schedules: ScheduleManager;
+  public readonly messagingGateways: MessagingGatewayRegistry;
   public readonly recoveredOrphanTasksCount: number;
+  public readonly recoveredUncertainEffectsCount: number;
+
+  private activeToolset: ToolsetProfileName = 'full';
 
   private readonly circuitBreakers = new Map<string, CircuitBreakerState>();
   private readonly activeAbortControllers = new Map<string, AbortController>();
@@ -253,6 +300,10 @@ export class ShellGPTOrchestrator extends EventEmitter {
     this.telemetry = new TelemetryManager(workspaceDir, () =>
       this.configManager.secrets.getKnownSecrets(),
     );
+    this.telemetry.configureOtlp({
+      enabled: cfg.observability.otlpEnabled,
+      endpoint: cfg.observability.otlpEndpoint,
+    });
     this.permissions = new PermissionEngine(
       workspaceDir,
       cfg.general.defaultPermissionMode,
@@ -266,7 +317,18 @@ export class ShellGPTOrchestrator extends EventEmitter {
       cfg.memory.databasePath,
       () => this.configManager.secrets.getKnownSecrets(),
     );
+    this.permissions.setAuditPersistCallback((entry) => {
+      this.memory.recordPermissionDecision({
+        sessionId: this.activeSession?.id || 'global',
+        actor: entry.actor,
+        category: entry.category,
+        target: entry.target,
+        decision: entry.decision,
+        reason: entry.reason,
+      });
+    });
     this.toolkit = new CodingToolkit(workspaceDir, this.permissions, this.memory);
+    this.repoIndex = new RepoIndex(workspaceDir, this.permissions);
     this.mcp = new McpManager(workspaceDir, this.permissions, this.telemetry);
     this.rea = new ReaIntegration(workspaceDir, this.mcp);
     if (cfg.mcp.reaEnabled) {
@@ -277,7 +339,41 @@ export class ShellGPTOrchestrator extends EventEmitter {
       cfg.providers,
       this.configManager.secrets,
       cfg.credentialProfiles,
+      cfg.routing.activeCredentialProfileId,
     );
+    const persistedRouting = this.memory.getRoutingOutcomes(200);
+    if (persistedRouting.length > 0) {
+      this.providers.router.loadPersistedOutcomes(
+        persistedRouting.map((o) => {
+          const parsedStrategy = RoutingStrategySchema.safeParse(o.strategy);
+          return {
+            timestamp: o.timestamp,
+            providerId: o.providerId,
+            model: o.model,
+            strategy: parsedStrategy.success ? parsedStrategy.data : 'priority',
+            taskType: o.taskType,
+            success: o.success,
+            verified: o.verified,
+            verificationSource: o.verificationSource,
+            latencyMs: o.latencyMs,
+            statusCode: o.statusCode,
+            error: o.error,
+          };
+        }),
+      );
+    }
+    this.configManager.onChange((updatedCfg) => {
+      this.providers.syncProfiles(
+        updatedCfg.providers,
+        updatedCfg.credentialProfiles,
+        updatedCfg.routing.activeCredentialProfileId,
+      );
+      this.instructions.setCompatibilityMode(updatedCfg.compatibility.mode);
+      this.telemetry.configureOtlp({
+        enabled: updatedCfg.observability.otlpEnabled,
+        endpoint: updatedCfg.observability.otlpEndpoint,
+      });
+    });
     this.antigravity = new AntigravityAdapter({
       workspaceDir,
       binaryPath: cfg.agents.antigravity.binaryPath,
@@ -298,10 +394,14 @@ export class ShellGPTOrchestrator extends EventEmitter {
     });
     this.claude = new ClaudeAdapter({
       enabled: cfg.agents.claude.enabled,
+      workspaceDir,
       binaryPath: cfg.agents.claude.binaryPath,
       defaultModel: cfg.agents.claude.defaultModel,
+      permissions: this.permissions,
     });
     this.hermesBridge = new HermesCompatibilityBridge(workspaceDir);
+    this.schedules = new ScheduleManager(workspaceDir);
+    this.messagingGateways = new MessagingGatewayRegistry(workspaceDir);
 
     this.instructions = new InstructionBridge(workspaceDir, '', cfg.compatibility.mode);
     this.skills = new SkillManager(workspaceDir, cfg.compatibility.mode);
@@ -354,9 +454,176 @@ export class ShellGPTOrchestrator extends EventEmitter {
       maxTasksPerSession: 30,
     });
 
-    // Recover any orphaned tasks from an unexpected prior CLI exit (Phase 3)
+    this.setupManager = new SetupManager(workspaceDir, this.permissions);
+    this.contextEngine = new CanonicalContextEngine({
+      workspaceDir,
+      memory: this.memory,
+      permissions: this.permissions,
+      toolkit: this.toolkit,
+      repoIndex: this.repoIndex,
+    });
+    this.teamCoordinator = new AgentTeamCoordinator(this.instructions, this.scheduler);
+    this.runtimeRegistry = new RuntimeCapabilityRegistry(workspaceDir, this.permissions, [
+      {
+        runtimeId: 'antigravity',
+        displayName: 'Google Antigravity',
+        enabled: cfg.agents.antigravity.enabled,
+        binaryHint: cfg.agents.antigravity.binaryPath || 'agy',
+        extraCandidates: ['/home/codespace/.local/bin/agy', '/usr/local/bin/agy'],
+        minVersion: '1.0.0',
+        requiresNetwork: true,
+        probe: async () => {
+          const st = await this.antigravity.getStatus();
+          return {
+            installed: st.installed,
+            authenticated: st.authenticated,
+            version: st.version,
+            binaryPath: st.binaryPath,
+            protocolCompatible: st.installed ? st.supportsStreaming && st.supportsAcp : false,
+            configurationAvailable: st.installed,
+            sandboxCompatible: st.installed ? !st.sandboxIsolatedHome || st.authenticated : true,
+            availableModels: st.availableModels,
+            capabilities: ['planning', 'research', 'architecture', 'autonomous-implementation', 'rea', 'acp', 'stream-json'],
+            diagnostic: st.diagnostic,
+            remediation: st.authenticated
+              ? []
+              : [
+                  st.sandboxIsolatedHome
+                    ? 'Authenticate in host terminal (`agy acp --login`) or set writable ANTIGRAVITY_HOME.'
+                    : 'Run `agy acp --login` to authenticate.',
+                ],
+          };
+        },
+      },
+      {
+        runtimeId: 'codex',
+        displayName: 'OpenAI Codex',
+        enabled: cfg.agents.codex.enabled,
+        binaryHint: cfg.agents.codex.binaryPath || 'codex',
+        extraCandidates: ['/home/codespace/.local/bin/codex', '/usr/local/bin/codex'],
+        minVersion: '0.1.0',
+        requiresNetwork: true,
+        probe: async () => {
+          const st = await this.codex.getStatus();
+          return {
+            installed: st.installed,
+            authenticated: st.authenticated,
+            version: st.version,
+            binaryPath: st.binaryPath,
+            symlinkPresent: st.symlinkPresent,
+            symlinkTarget: st.symlinkTarget,
+            protocolCompatible: st.installed ? st.supportsThreads && st.supportsStreaming : false,
+            configurationAvailable: st.installed,
+            sandboxCompatible: st.installed,
+            availableModels: st.availableModels,
+            capabilities: ['implementation', 'debugging', 'testing', 'refactoring', 'code-review', 'threads', ...(st.supportsAppServer ? ['app-server'] : [])],
+            diagnostic: st.diagnostic,
+            remediation: st.authenticated ? [] : ['Run `codex login` or configure OPENAI_API_KEY.'],
+          };
+        },
+      },
+      {
+        runtimeId: 'hermes',
+        displayName: 'Hermes Agent (ACP)',
+        enabled: cfg.agents.hermes.enabled,
+        binaryHint: cfg.agents.hermes.binaryPath || 'hermes',
+        extraCandidates: ['hermes-acp'],
+        minVersion: '0.1.0',
+        requiresNetwork: true,
+        probe: async () => {
+          const st = await this.hermes.getStatus();
+          const caps = await this.hermes.getCapabilities();
+          return {
+            installed: st.installed,
+            authenticated: st.authenticated,
+            version: st.version,
+            binaryPath: st.binaryPath,
+            protocolCompatible: st.installed ? st.transport === 'acp-stdio' : false,
+            configurationAvailable: st.installed ? st.authenticated : false,
+            sandboxCompatible: st.installed,
+            availableModels: caps.supportedModels,
+            capabilities: ['acp-stdio', 'session-load', 'permission-gating', 'coding', 'skills', 'memory'],
+            diagnostic: st.diagnostic,
+            remediation: st.installed && !st.authenticated ? ['Configure $HERMES_HOME/config.yaml or .env before launching Hermes ACP.'] : [],
+          };
+        },
+      },
+      {
+        runtimeId: 'claude',
+        displayName: 'Claude Code Adapter (Optional)',
+        enabled: cfg.agents.claude.enabled,
+        binaryHint: cfg.agents.claude.binaryPath || 'claude',
+        extraCandidates: ['/home/codespace/.local/bin/claude', '/usr/local/bin/claude'],
+        minVersion: '1.0.0',
+        requiresNetwork: true,
+        probe: async () => {
+          const st = await this.claude.getStatus();
+          return {
+            installed: st.installed,
+            authenticated: st.authenticated,
+            version: st.version,
+            binaryPath: st.binaryPath,
+            symlinkPresent: st.symlinkPresent,
+            symlinkTarget: st.symlinkTarget,
+            protocolCompatible: st.installed,
+            configurationAvailable: st.enabled,
+            sandboxCompatible: st.installed,
+            availableModels: [],
+            capabilities: ['coding', 'review', 'stream-json'],
+            diagnostic: st.diagnostic,
+            remediation: st.enabled ? [] : ['Optional adapter disabled by default; enable via agents.claude.enabled=true only if needed.'],
+          };
+        },
+      },
+      {
+        runtimeId: 'rea',
+        displayName: 'REA Reverse-Engineering MCP',
+        enabled: cfg.mcp.reaEnabled,
+        binaryHint: process.env.REA_BIN || 'rea',
+        extraCandidates: ['rea-agents'],
+        minVersion: '0.1.0',
+        requiresNetwork: false,
+        probe: async () => {
+          const bin = this.rea.detectBinary();
+          const doc = await this.rea.runDoctor();
+          const mcpStatus = this.mcp.getServerStatus('rea');
+          return {
+            installed: bin.installed,
+            authenticated: bin.installed,
+            version: bin.version,
+            binaryPath: bin.binaryPath,
+            protocolCompatible: bin.installed ? doc.mcpHealthy || Boolean(mcpStatus) : false,
+            configurationAvailable: bin.installed && Boolean(mcpStatus?.trusted !== false),
+            sandboxCompatible: bin.installed,
+            availableModels: [],
+            capabilities: doc.engines.filter((e) => e.available).flatMap((e) => e.capabilities),
+            diagnostic: doc.diagnostic,
+            remediation: bin.installed ? [] : ['Install rea-agents and approve the REA MCP server before authorized analysis.'],
+          };
+        },
+      },
+    ]);
+
+    // Recover any orphaned tasks from an unexpected prior CLI exit (Phase 3 / V5 Durable Reconciliation)
     const recoveredTasks = this.memory.recoverOrphanedTasks(process.pid);
     this.recoveredOrphanTasksCount = recoveredTasks.length;
+    this.recoveredUncertainEffectsCount = this.reconcileStartupEffects(recoveredTasks);
+
+    // Clean up orphaned worktree directories left behind by dead processes
+    const worktreesRoot = path.join(this.workspaceDir, '.shellgpt', 'worktrees');
+    if (fs.existsSync(worktreesRoot)) {
+      try {
+        for (const entry of fs.readdirSync(worktreesRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const activeRun = this.memory.getActiveRun(entry.name);
+          if (!activeRun || activeRun.status !== 'running') {
+            this.toolkit.removeIsolatedWorktree(path.join(worktreesRoot, entry.name));
+          }
+        }
+      } catch {
+        // Best-effort orphaned worktree cleanup
+      }
+    }
 
     const existingSessions = this.memory.listSessions();
     this.activeSession =
@@ -368,6 +635,14 @@ export class ShellGPTOrchestrator extends EventEmitter {
         executionMode: cfg.general.executionMode,
         permissionMode: cfg.general.defaultPermissionMode,
       });
+  }
+
+  public getActiveToolset(): ToolsetProfileName {
+    return this.activeToolset;
+  }
+
+  public setActiveToolset(toolset: ToolsetProfileName): void {
+    this.activeToolset = toolset;
   }
 
   public emitAgentEvent(event: AgentEvent): void {
@@ -408,7 +683,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         step: 3,
         name: 'Initialize session database',
         status: 'ok',
-        detail: `SQLite initialized (${this.memory.listSessions().length} session(s), ${this.recoveredOrphanTasksCount} orphaned task(s) recovered)`,
+        detail: `SQLite initialized (${this.memory.listSessions().length} session(s), ${this.recoveredOrphanTasksCount} orphaned task(s) recovered, ${this.recoveredUncertainEffectsCount} uncertain effect(s) reconciled)`,
       },
       {
         step: 4,
@@ -737,12 +1012,12 @@ export class ShellGPTOrchestrator extends EventEmitter {
    * Lists all agent capabilities across Antigravity, Codex, Hermes, and Optional Claude.
    */
   public async getAgentCapabilities(): Promise<AgentCapabilityDescriptor[]> {
-    const [agyStatus, codexStatus, hermesStatus] = await Promise.all([
+    const [agyStatus, codexStatus, hermesStatus, claudeStatus] = await Promise.all([
       this.antigravity.getStatus(),
       this.codex.getStatus(),
       this.hermes.getStatus(),
+      this.claude.getStatus(),
     ]);
-    const claudeStatus = this.claude.getStatus();
     const cfg = this.configManager.get();
 
     const descriptors: AgentCapabilityDescriptor[] = [
@@ -828,22 +1103,79 @@ export class ShellGPTOrchestrator extends EventEmitter {
   }
 
   /**
+   * Records a routing outcome into both SQLite learning memory and live EWMA router telemetry.
+   * Only genuine verification (tests/build/typecheck) may mark `verified: true`.
+   */
+  public recordVerifiedRoutingOutcome(outcome: {
+    providerId: string;
+    model: string;
+    taskType?: string;
+    strategy?: ReturnType<ConfigManager['get']>['routing']['modelStrategy'];
+    success: boolean;
+    verified?: boolean;
+    verificationSource?: string;
+    latencyMs: number;
+    statusCode?: number;
+    error?: string;
+  }): void {
+    const cfg = this.configManager.get();
+    const strategy = outcome.strategy || cfg.routing.modelStrategy;
+    const verified = Boolean(outcome.success && outcome.verified);
+    this.memory.recordRoutingOutcome({
+      providerId: outcome.providerId,
+      model: outcome.model,
+      taskType: outcome.taskType,
+      strategy,
+      success: outcome.success,
+      verified,
+      verificationSource: outcome.verificationSource,
+      latencyMs: outcome.latencyMs,
+      statusCode: outcome.statusCode,
+      error: outcome.error,
+    });
+    this.providers.recordRequestOutcome({
+      providerId: outcome.providerId,
+      model: outcome.model,
+      taskType: outcome.taskType,
+      strategy,
+      success: outcome.success,
+      verified,
+      verificationSource: outcome.verificationSource,
+      latencyMs: outcome.latencyMs,
+      statusCode: outcome.statusCode,
+      error: outcome.error,
+    });
+  }
+
+  public resetRoutingLearning(): { removedRows: number } {
+    const removedRows = this.memory.clearRoutingLearning();
+    this.providers.resetRoutingLearning();
+    return { removedRows };
+  }
+
+  /**
    * Explains model and agent routing policy decisions without mutating state (`/route explain`).
    */
   public async explainRoute(options: {
     taskOverrideAgent?: string;
     taskOverrideModel?: string;
+    taskType?: RoutingTaskType;
+    dataClassification?: DataClassification;
   } = {}): Promise<{
     decision: RouteDecision;
     providerExplanation: RoutingExplanation;
   }> {
     const cfg = this.configManager.get();
+    const taskSpec = options.taskType ? cfg.routing.taskSpecializations[options.taskType] : undefined;
     const [decision, providerExplanation] = await Promise.all([
       this.resolveRoute(options),
       this.providers.explainRoute(cfg.routing.providerPriority, {
         providerId: cfg.routing.activeProviderId,
         model: options.taskOverrideModel || cfg.routing.activeModel,
         strategy: cfg.routing.modelStrategy,
+        taskType: options.taskType,
+        taskSpecialization: taskSpec,
+        dataClassification: options.dataClassification ?? cfg.routing.dataClassificationDefault,
         maxCostPerMillion: cfg.routing.maxCostPerMillion,
         allowBillableFallback: cfg.routing.allowBillableFallback,
       }),
@@ -865,6 +1197,8 @@ export class ShellGPTOrchestrator extends EventEmitter {
   public async resolveRoute(options: {
     taskOverrideAgent?: string;
     taskOverrideModel?: string;
+    taskType?: RoutingTaskType;
+    dataClassification?: DataClassification;
   } = {}): Promise<RouteDecision> {
     const cfg = this.configManager.get();
     const [agyStatus, codexStatus, hermesStatus] = await Promise.all([
@@ -902,6 +1236,43 @@ export class ShellGPTOrchestrator extends EventEmitter {
       supportingAgents.push('hermes');
     }
 
+    const isLocalOnlyStrategy = cfg.routing.modelStrategy === 'local-only';
+    const isPrivacyFirstStrategy = cfg.routing.modelStrategy === 'privacy-first';
+
+    const tryLocalRecoveryRoute = async (
+      priorityTierUsed: number,
+      explicitLocal: boolean,
+    ): Promise<RouteDecision | undefined> => {
+      if (!explicitLocal && !cfg.routing.allowLocalModelRecovery) return undefined;
+      const localHit = await this.providers.routeModel(cfg.routing.providerPriority, {
+        local: true,
+        model: options.taskOverrideModel || cfg.routing.activeModel,
+        strategy: cfg.routing.modelStrategy,
+        taskType: options.taskType,
+        taskSpecialization: options.taskType ? cfg.routing.taskSpecializations[options.taskType] : undefined,
+        dataClassification: options.dataClassification ?? cfg.routing.dataClassificationDefault,
+      });
+      if (!localHit || this.isCircuitOpen(`local:${localHit.provider.id}`)) return undefined;
+      const model = options.taskOverrideModel || localHit.model;
+      const allowCloudWorkers =
+        localHit.provider.profile.dataSharingAllowed !== false &&
+        !isLocalOnlyStrategy &&
+        !isPrivacyFirstStrategy;
+      return {
+        mode: 'MODE_D_LOCAL_RECOVERY',
+        primaryBrain: `local:${localHit.provider.id}`,
+        activeModel: model,
+        supportingAgents: allowCloudWorkers ? supportingAgents : [],
+        priorityTierUsed,
+        reason: explicitLocal
+          ? `Explicitly selected local model backend "${localHit.provider.id}".`
+          : `Activated Local Model Recovery via ${localHit.provider.id} (MODE D).`,
+        reducedCapabilityWarning: explicitLocal
+          ? 'Local model active: verify tool-calling reliability for multi-step operations.'
+          : 'Running on local model recovery backend. Complex multi-tool delegations may operate with reduced capability.',
+      };
+    };
+
     const requestedChoice =
       options.taskOverrideAgent ||
       (cfg.routing.explicitAgent !== 'auto' ? cfg.routing.explicitAgent : undefined);
@@ -928,7 +1299,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
             options.taskOverrideModel ||
             cfg.routing.activeModel ||
             cfg.agents.antigravity.defaultModel ||
-            agyStatus.availableModels[0] ||
+            agyStatus.availableModels?.[0] ||
             'configured-default',
           supportingAgents: supportingAgents.filter((a) => a !== 'antigravity'),
           priorityTierUsed: tierForExplicit,
@@ -955,7 +1326,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
             options.taskOverrideModel ||
             cfg.routing.activeModel ||
             cfg.agents.codex.defaultModel ||
-            codexStatus.availableModels[0] ||
+            codexStatus.availableModels?.[0] ||
             'configured-default',
           supportingAgents: supportingAgents.filter((a) => a !== 'codex'),
           priorityTierUsed: tierForExplicit,
@@ -994,6 +1365,9 @@ export class ShellGPTOrchestrator extends EventEmitter {
           providerId: cfg.routing.activeProviderId || 'asemprotic', local: false,
           model: options.taskOverrideModel || cfg.routing.activeModel,
           strategy: cfg.routing.modelStrategy, maxCostPerMillion: cfg.routing.maxCostPerMillion,
+          taskType: options.taskType,
+          taskSpecialization: options.taskType ? cfg.routing.taskSpecializations[options.taskType] : undefined,
+          dataClassification: options.dataClassification ?? cfg.routing.dataClassificationDefault,
           excludeProviders: this.providers.listProviders().filter(p => this.isCircuitOpen(`custom-api:${p.id}`)).map(p => p.id),
         });
         if (hit) return {
@@ -1003,136 +1377,118 @@ export class ShellGPTOrchestrator extends EventEmitter {
       }
 
       if (requestedChoice === 'local') {
-        const localHit = await this.providers.routeModel(cfg.routing.providerPriority, { local: true, model: options.taskOverrideModel || cfg.routing.activeModel });
-        if (localHit) {
-          const model =
-            options.taskOverrideModel ||
-            localHit.model;
-          return {
-            mode: 'MODE_D_LOCAL_RECOVERY',
-            primaryBrain: `local:${localHit.provider.id}`,
-            activeModel: model,
-            supportingAgents,
-            priorityTierUsed: tierForExplicit,
-            reason: `Explicitly selected local model backend "${localHit.provider.id}".`,
-            reducedCapabilityWarning:
-              'Local model active: verify tool-calling reliability for multi-step operations.',
-          };
-        }
+        const localDecision = await tryLocalRecoveryRoute(tierForExplicit, true);
+        if (localDecision) return localDecision;
       }
 
       return {
-        mode: 'SETUP_REQUIRED', primaryBrain: 'none', activeModel: 'none', supportingAgents,
+        mode: 'SETUP_REQUIRED', primaryBrain: 'none', activeModel: 'none', supportingAgents: isLocalOnlyStrategy ? [] : supportingAgents,
         priorityTierUsed: tierForExplicit, reason: `The explicitly selected ${requestedChoice} provider/agent is unavailable or does not meet policy; manual selection preserved.`,
         setupInstructions: ['Check provider/agent installation, authentication, health, and configured model name.'],
       };
     }
 
-    // Tier 3: provider-neutral model selection with explicit billing authorization.
-    if (cfg.routing.preferCustomApiWhenHealthy && cfg.agents.customLlm.enabled) {
-      const excludeProviders = this.providers.listProviders().filter(p => this.isCircuitOpen(`custom-api:${p.id}`)).map(p => p.id);
-      const modelRequest = {
-        model: options.taskOverrideModel || cfg.routing.activeModel,
-        strategy: cfg.routing.modelStrategy, maxCostPerMillion: cfg.routing.maxCostPerMillion,
-        excludeProviders, local: false,
-      };
-      let hit = cfg.routing.activeProviderId ? await this.providers.routeModel(cfg.routing.providerPriority, { ...modelRequest, providerId: cfg.routing.activeProviderId }) : undefined;
-      if (!hit && cfg.routing.enableAutomaticFallback) hit = await this.providers.routeModel(cfg.routing.providerPriority, {
-        ...modelRequest, allowBillableFallback: cfg.routing.allowBillableFallback,
-      });
-      if (hit) return {
-        mode: 'MODE_A_CUSTOM_API', primaryBrain: `custom-api:${hit.provider.id}`, activeModel: hit.model,
-        supportingAgents, priorityTierUsed: 3, reason: `Selected verified model catalog entry ${hit.model} from authorized provider ${hit.provider.id}.`,
-      };
+    // In privacy-first strategy, prefer verified local runtimes before cloud APIs or external agents.
+    if (isPrivacyFirstStrategy) {
+      const preferredLocal = await tryLocalRecoveryRoute(3, false);
+      if (preferredLocal) return preferredLocal;
     }
 
-    // Tier 4: Configured preferred primary CLI agent (MODE B — Antigravity Primary Brain)
-    if (
-      cfg.routing.preferAntigravityWhenNoApi &&
-      cfg.agents.antigravity.enabled &&
-      agyStatus.installed &&
-      agyStatus.authenticated &&
-      !this.isCircuitOpen('antigravity')
-    ) {
-      return {
-        mode: 'MODE_B_ANTIGRAVITY_PRIMARY',
-        primaryBrain: 'antigravity',
-        activeModel:
-          options.taskOverrideModel ||
-          cfg.routing.activeModel ||
-          cfg.agents.antigravity.defaultModel ||
-          agyStatus.availableModels[0] ||
-          'configured-default',
-        supportingAgents: supportingAgents.filter((a) => a !== 'antigravity'),
-        priorityTierUsed: 4,
-        reason: 'No primary API configured; Google Antigravity is installed, authenticated, and ready (MODE B).',
-      };
-    }
+    // In local-only strategy, bypass all cloud APIs and cloud external agents strictly.
+    if (!isLocalOnlyStrategy) {
+      // Tier 3: provider-neutral model selection with explicit billing authorization.
+      if (cfg.routing.preferCustomApiWhenHealthy && cfg.agents.customLlm.enabled) {
+        const excludeProviders = this.providers.listProviders().filter(p => this.isCircuitOpen(`custom-api:${p.id}`)).map(p => p.id);
+        const modelRequest = {
+          model: options.taskOverrideModel || cfg.routing.activeModel,
+          strategy: cfg.routing.modelStrategy, maxCostPerMillion: cfg.routing.maxCostPerMillion,
+          taskType: options.taskType,
+          taskSpecialization: options.taskType ? cfg.routing.taskSpecializations[options.taskType] : undefined,
+          dataClassification: options.dataClassification ?? cfg.routing.dataClassificationDefault,
+          excludeProviders, local: false,
+        };
+        let hit = cfg.routing.activeProviderId ? await this.providers.routeModel(cfg.routing.providerPriority, { ...modelRequest, providerId: cfg.routing.activeProviderId }) : undefined;
+        if (!hit && cfg.routing.enableAutomaticFallback) hit = await this.providers.routeModel(cfg.routing.providerPriority, {
+          ...modelRequest, allowBillableFallback: cfg.routing.allowBillableFallback,
+        });
+        if (hit) return {
+          mode: 'MODE_A_CUSTOM_API', primaryBrain: `custom-api:${hit.provider.id}`, activeModel: hit.model,
+          supportingAgents, priorityTierUsed: 3, reason: `Selected verified model catalog entry ${hit.model} from authorized provider ${hit.provider.id}.`,
+        };
+      }
 
-    // Tier 5: Healthy authenticated alternative agent (MODE C — Codex Primary Brain)
-    if (
-      cfg.routing.fallbackToCodex &&
-      cfg.agents.codex.enabled &&
-      codexStatus.installed &&
-      codexStatus.authenticated &&
-      !this.isCircuitOpen('codex')
-    ) {
-      return {
-        mode: 'MODE_C_CODEX_PRIMARY',
-        primaryBrain: 'codex',
-        activeModel:
-          options.taskOverrideModel ||
-          cfg.routing.activeModel ||
-          cfg.agents.codex.defaultModel ||
-          codexStatus.availableModels[0] ||
-          'configured-default',
-        supportingAgents: supportingAgents.filter((a) => a !== 'codex'),
-        priorityTierUsed: 5,
-        reason: 'Selected authenticated OpenAI Codex as primary brain via fallback policy (MODE C).',
-      };
-    }
-
-    // Tier 5.5: Hermes Agent (ACP bridge)
-    if (
-      cfg.routing.fallbackToHermes &&
-      cfg.agents.hermes.enabled &&
-      hermesStatus.installed &&
-      hermesStatus.authenticated &&
-      !this.isCircuitOpen('hermes')
-    ) {
-      return {
-        mode: 'MODE_E_HERMES_PRIMARY',
-        primaryBrain: 'hermes',
-        activeModel:
-          options.taskOverrideModel ||
-          cfg.routing.activeModel ||
-          cfg.agents.hermes.defaultModel ||
-          'hermes-configured',
-        supportingAgents: supportingAgents.filter((a) => a !== 'hermes'),
-        priorityTierUsed: 5,
-        reason: 'Selected authenticated Hermes Agent (ACP) as primary brain (MODE E).',
-      };
-    }
-
-    // Tier 6: Local Model Recovery (MODE D)
-    if (cfg.routing.allowLocalModelRecovery) {
-      const localHit = await this.providers.routeModel(cfg.routing.providerPriority, { local: true, model: options.taskOverrideModel || cfg.routing.activeModel });
-      if (localHit && !this.isCircuitOpen(`local:${localHit.provider.id}`)) {
-        const model =
-          options.taskOverrideModel ||
-          localHit.model;
+      // Tier 4: Configured preferred primary CLI agent (MODE B — Antigravity Primary Brain)
+      if (
+        cfg.routing.preferAntigravityWhenNoApi &&
+        cfg.agents.antigravity.enabled &&
+        agyStatus.installed &&
+        agyStatus.authenticated &&
+        !this.isCircuitOpen('antigravity')
+      ) {
         return {
-          mode: 'MODE_D_LOCAL_RECOVERY',
-          primaryBrain: `local:${localHit.provider.id}`,
-          activeModel: model,
-          supportingAgents,
-          priorityTierUsed: 6,
-          reason: `Activated Local Model Recovery via ${localHit.provider.id} (MODE D).`,
-          reducedCapabilityWarning:
-            'Running on local model recovery backend. Complex multi-tool delegations may operate with reduced capability.',
+          mode: 'MODE_B_ANTIGRAVITY_PRIMARY',
+          primaryBrain: 'antigravity',
+          activeModel:
+            options.taskOverrideModel ||
+            cfg.routing.activeModel ||
+            cfg.agents.antigravity.defaultModel ||
+            agyStatus.availableModels?.[0] ||
+            'configured-default',
+          supportingAgents: supportingAgents.filter((a) => a !== 'antigravity'),
+          priorityTierUsed: 4,
+          reason: 'No primary API configured; Google Antigravity is installed, authenticated, and ready (MODE B).',
+        };
+      }
+
+      // Tier 5: Healthy authenticated alternative agent (MODE C — Codex Primary Brain)
+      if (
+        cfg.routing.fallbackToCodex &&
+        cfg.agents.codex.enabled &&
+        codexStatus.installed &&
+        codexStatus.authenticated &&
+        !this.isCircuitOpen('codex')
+      ) {
+        return {
+          mode: 'MODE_C_CODEX_PRIMARY',
+          primaryBrain: 'codex',
+          activeModel:
+            options.taskOverrideModel ||
+            cfg.routing.activeModel ||
+            cfg.agents.codex.defaultModel ||
+            codexStatus.availableModels?.[0] ||
+            'configured-default',
+          supportingAgents: supportingAgents.filter((a) => a !== 'codex'),
+          priorityTierUsed: 5,
+          reason: 'Selected authenticated OpenAI Codex as primary brain via fallback policy (MODE C).',
+        };
+      }
+
+      // Tier 5.5: Hermes Agent (ACP bridge)
+      if (
+        cfg.routing.fallbackToHermes &&
+        cfg.agents.hermes.enabled &&
+        hermesStatus.installed &&
+        hermesStatus.authenticated &&
+        !this.isCircuitOpen('hermes')
+      ) {
+        return {
+          mode: 'MODE_E_HERMES_PRIMARY',
+          primaryBrain: 'hermes',
+          activeModel:
+            options.taskOverrideModel ||
+            cfg.routing.activeModel ||
+            cfg.agents.hermes.defaultModel ||
+            'hermes-configured',
+          supportingAgents: supportingAgents.filter((a) => a !== 'hermes'),
+          priorityTierUsed: 5,
+          reason: 'Selected authenticated Hermes Agent (ACP) as primary brain (MODE E).',
         };
       }
     }
+
+    // Tier 6: Local Model Recovery (MODE D)
+    const fallbackLocal = await tryLocalRecoveryRoute(6, false);
+    if (fallbackLocal) return fallbackLocal;
 
     // Tier 7: Honest Setup & Authentication Guidance (Never fake operational status!)
     const asem = resolveAsemproticConfig();
@@ -1222,6 +1578,13 @@ export class ShellGPTOrchestrator extends EventEmitter {
       agentId: envelope.assigned_to,
       objective: envelope.objective,
       depth,
+      priority: envelope.priority,
+      retryBudget: envelope.retry_budget,
+      costBudgetUsd: envelope.cost_budget_usd,
+      dependencies: envelope.dependencies,
+      expectedArtifacts: envelope.expected_outputs,
+      validationCommands: envelope.validation_commands,
+      permissionsMode: envelope.permissions,
       initialState: 'CREATED',
     });
 
@@ -1308,6 +1671,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
       let summary = '';
       const filesModified: string[] = [];
       const commandsExecuted: string[] = [];
+      const toolEvents: Array<{ name: string; args: Record<string, unknown>; output?: string }> = [];
       let externalSessionRef: string | undefined;
 
       if (envelope.assigned_to === 'codex') {
@@ -1324,6 +1688,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         summary = res.responseText;
         filesModified.push(...res.filesModified);
         if (res.commandsExecuted) commandsExecuted.push(...res.commandsExecuted);
+        toolEvents.push(...res.toolEvents);
         externalSessionRef = res.sessionRef || res.threadId;
         this.telemetry.updateTask(envelope.task_id, (rec) => {
           rec.tokenUsage = {
@@ -1350,6 +1715,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         if (res.filesModified) {
           filesModified.push(...res.filesModified);
         }
+        toolEvents.push(...res.toolEvents);
         externalSessionRef = res.conversationId;
         this.telemetry.updateTask(envelope.task_id, (rec) => {
           rec.tokenUsage = {
@@ -1378,6 +1744,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         summary = res.responseText;
         filesModified.push(...res.filesModified);
         commandsExecuted.push(...res.commandsExecuted);
+        toolEvents.push(...res.toolEvents);
         externalSessionRef = res.externalSessionRef;
         this.telemetry.updateTask(envelope.task_id, (rec) => {
           rec.tokenUsage = {
@@ -1413,6 +1780,28 @@ export class ShellGPTOrchestrator extends EventEmitter {
         externalSessionRef = gen.id;
       } else {
         throw new Error(`Unsupported target agent "${envelope.assigned_to}".`);
+      }
+
+      const isAllowedPath = (relFile: string): boolean => {
+        if (
+          envelope.allowed_paths.length === 0 ||
+          envelope.allowed_paths.includes('.') ||
+          envelope.allowed_paths.includes('*')
+        ) {
+          return true;
+        }
+        const normFile = relFile.replace(/^\.\//, '').replace(/\\/g, '/');
+        return envelope.allowed_paths.some((allowed) => {
+          const normAllowed = allowed.replace(/^\.\//, '').replace(/\\/g, '/').replace(/\/$/, '');
+          return normFile === normAllowed || normFile.startsWith(normAllowed + '/');
+        });
+      };
+
+      const outOfScopeFiles = filesModified.filter((f) => !isAllowedPath(f));
+      if (outOfScopeFiles.length > 0) {
+        throw new Error(
+          `Delegated task modified path(s) outside allowed_paths [${envelope.allowed_paths.join(', ')}]: ${outOfScopeFiles.join(', ')}`,
+        );
       }
 
       // 4. Transition RUNNING -> VERIFYING
@@ -1512,7 +1901,9 @@ export class ShellGPTOrchestrator extends EventEmitter {
       return {
         task_id: envelope.task_id,
         parent_id: envelope.parent_id,
+        calling_runtime: envelope.requested_by,
         assigned_to: envelope.assigned_to,
+        assigned_runtime: envelope.assigned_to,
         role: envelope.role,
         status: 'completed',
         execution_status: 'completed',
@@ -1520,10 +1911,14 @@ export class ShellGPTOrchestrator extends EventEmitter {
         files_modified: filesModified,
         files_changed: filesModified,
         artifacts: [],
+        tool_events: toolEvents,
         test_results: testResults,
         commands_executed: commandsExecuted,
         unresolved_issues: [],
         session_reference: externalSessionRef || envelope.parent_session_id,
+        execution_session: externalSessionRef || envelope.parent_session_id,
+        allowed_permissions: envelope.permissions,
+        workspace: this.workspaceDir,
         verified_evidence:
           testResults.length > 0
             ? `${testResults.filter((t) => t.passed).length}/${testResults.length} validation command(s) passed`
@@ -1569,7 +1964,9 @@ export class ShellGPTOrchestrator extends EventEmitter {
       return {
         task_id: envelope.task_id,
         parent_id: envelope.parent_id,
+        calling_runtime: envelope.requested_by,
         assigned_to: envelope.assigned_to,
+        assigned_runtime: envelope.assigned_to,
         role: envelope.role,
         status: isCancelled ? 'cancelled' : 'failed',
         execution_status: isCancelled ? 'cancelled' : 'failed',
@@ -1577,10 +1974,14 @@ export class ShellGPTOrchestrator extends EventEmitter {
         files_modified: [],
         files_changed: [],
         artifacts: [],
+        tool_events: [],
         test_results: [],
         commands_executed: [],
         unresolved_issues: [errMsg],
         session_reference: envelope.parent_session_id,
+        execution_session: envelope.parent_session_id,
+        allowed_permissions: envelope.permissions,
+        workspace: this.workspaceDir,
         validation_passed: false,
         validation_outputs: [],
         duration_ms: Date.now() - startTime,
@@ -1642,6 +2043,72 @@ export class ShellGPTOrchestrator extends EventEmitter {
   }
 
   /**
+   * Permission-gated V6 Self-Healing workflow:
+   * DETECT -> DIAGNOSE -> PLAN_REPAIR -> APPROVE -> REPAIR -> VERIFY -> REPORT.
+   */
+  public async planAndExecuteSelfHealing(params: {
+    errorOutput: string;
+    proposedCommands?: string[];
+    repairHandler: (
+      attempt: number,
+      classification: ErrorClassification,
+      diagnosis: string,
+    ) => Promise<{ actionTaken: string }>;
+    verifyCommand: () => Promise<{ passed: boolean; evidence: string }>;
+    actor?: string;
+  }): Promise<SelfHealingReport> {
+    const maxAttempts = this.configManager.get().orchestration.maxRepairAttempts;
+    const { classification, diagnosis, suggestedFixCommand } = classifyExecutionError(params.errorOutput);
+    const repairPlan = [
+      `Diagnosis: [${classification}] ${diagnosis}`,
+      ...(params.proposedCommands && params.proposedCommands.length > 0
+        ? params.proposedCommands.map((c) => `Execute repair command: ${c}`)
+        : suggestedFixCommand
+          ? [`Suggested fix: ${suggestedFixCommand}`]
+          : ['Apply targeted code/config repair and re-run verification']),
+    ];
+
+    const target =
+      params.proposedCommands?.join(' && ') || suggestedFixCommand || `self-heal:${classification}`;
+    const approval = await this.permissions.checkPermission({
+      id: `heal_${crypto.randomUUID().slice(0, 8)}`,
+      actor: params.actor || 'self-healing-engine',
+      category: 'shell_command',
+      target,
+      description: `Approve self-healing repair plan (${classification}): ${diagnosis}`,
+      riskLevel: params.proposedCommands && params.proposedCommands.length > 0 ? 'high' : 'medium',
+    });
+
+    if (!approval.allowed) {
+      return {
+        detected: true,
+        classification,
+        diagnosis,
+        attemptsUsed: 0,
+        maxAttempts,
+        fixedAndVerified: false,
+        verificationEvidence: `Repair plan awaiting/denied permission (${approval.decision}): ${approval.reason}`,
+        actionsTaken: [],
+        repairPlan,
+        approvalRequired: true,
+        approvalGranted: false,
+      };
+    }
+
+    const res = await this.runSelfHealingLoop({
+      errorOutput: params.errorOutput,
+      repairHandler: params.repairHandler,
+      verifyCommand: params.verifyCommand,
+    });
+    return {
+      ...res,
+      repairPlan,
+      approvalRequired: true,
+      approvalGranted: true,
+    };
+  }
+
+  /**
    * Full 17-step Native Agent Execution Lifecycle (Section 10).
    */
   public async processUserRequest(params: {
@@ -1649,11 +2116,15 @@ export class ShellGPTOrchestrator extends EventEmitter {
     mode?: ExecutionMode;
     overrideAgent?: string;
     overrideModel?: string;
+    customSystemInstructions?: string;
+    activeFilesHint?: string[];
     onStage?: (stage: LifecycleStage, detail: string) => void;
     onStreamChunk?: (chunk: string) => void;
     signal?: AbortSignal;
   }): Promise<OrchestrationResponse> {
     const requestId = `req_${crypto.randomUUID().slice(0, 10)}`;
+    const turnStartedAt = Date.now();
+    const detectedTaskType = classifyPromptTaskType(params.prompt);
     const sessionId = this.activeSession.id;
     const cfg = this.configManager.get();
     const executionMode = params.mode || cfg.general.executionMode;
@@ -1687,7 +2158,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
     this.activeAbortControllers.set(requestId, requestAbort);
     recordStage('ACCEPT_REQUEST', `Accepted prompt (${params.prompt.length} chars) in mode="${executionMode}".`);
 
-    // 2. Load session context
+    // 2. Load session context & build Canonical Context Envelope
     if (cfg.memory.contextCompaction) {
       this.memory.compactSessionContext(sessionId, cfg.memory.maxContextTokens);
     }
@@ -1697,10 +2168,50 @@ export class ShellGPTOrchestrator extends EventEmitter {
       content: params.prompt,
     });
     const history = this.memory.getMessages(sessionId, 10);
-    recordStage('LOAD_SESSION_CONTEXT', `Loaded session ${sessionId} (${history.length} recent messages).`);
+    const mentionedFiles = Array.from(
+      params.prompt.matchAll(/(?:^|\s)@([A-Za-z0-9_./-]+)/g),
+    ).map((m) => m[1]);
+    const targetFilesForRules =
+      params.activeFilesHint ??
+      (mentionedFiles.length > 0 ? mentionedFiles : undefined);
+    const policy = this.instructions.resolvePolicy(
+      params.customSystemInstructions,
+      targetFilesForRules,
+    );
+    const activeSkillsSummary = this.skills.getProgressiveDisclosureSummary();
+    const homeDir = path.dirname(this.configManager.getGlobalConfigDir());
+    const outputStyle = resolveOutputStyleInstructions(
+      cfg.general.outputStyle,
+      this.workspaceDir,
+      homeDir,
+      cfg.compatibility.mode,
+    );
+    const projectMemories = this.memory.getProjectMemories().slice(0, 12);
+    const memorySection =
+      projectMemories.length > 0
+        ? `\n\n## Persistent Project Memory\n${projectMemories.map((m) => `- **${m.key}**: ${m.content}`).join('\n')}`
+        : '';
+    const styleSection = outputStyle
+      ? `\n\n## Output Style (${outputStyle.name})\n${outputStyle.instructions}`
+      : '';
+    const fullProjectInstructions = `${policy.canonicalText}${styleSection}${memorySection}\n\n## Available Skills\n${activeSkillsSummary}`;
+    const canonicalContext = this.contextEngine.buildEnvelope({
+      sessionId,
+      objective: params.prompt,
+      projectInstructions: fullProjectInstructions,
+      maxContextTokens: cfg.memory.maxContextTokens,
+    });
+    const conversationHistory = this.contextEngine.toConversationHistory(
+      sessionId,
+      canonicalContext,
+      10,
+    );
+    recordStage(
+      'LOAD_SESSION_CONTEXT',
+      `Loaded session ${sessionId} (${history.length} recent messages, ${canonicalContext.relevantFiles.length} relevant files, ~${canonicalContext.tokenBudget.estimatedTokens} tokens).`,
+    );
 
     // 3. Resolve instructions
-    const policy = this.instructions.resolvePolicy();
     recordStage(
       'RESOLVE_INSTRUCTIONS',
       `Resolved ${policy.sources.length} instruction sources (${policy.conflictsResolved.length} precedence conflicts resolved).`,
@@ -1710,6 +2221,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
     let route = await this.resolveRoute({
       taskOverrideAgent: params.overrideAgent,
       taskOverrideModel: params.overrideModel,
+      taskType: detectedTaskType,
     });
     recordStage(
       'SELECT_CONTROLLER',
@@ -1783,7 +2295,6 @@ export class ShellGPTOrchestrator extends EventEmitter {
 
     // 8. Select tools and agents
     const mcpTools = this.mcp.getDiscoveredTools();
-    const activeSkillsSummary = this.skills.getProgressiveDisclosureSummary();
     recordStage(
       'SELECT_TOOLS_AND_AGENTS',
       `Available: ${mcpTools.length} MCP tools, ${this.skills.listSkills().length} skills, supporting agents=[${route.supportingAgents.join(', ')}].`,
@@ -1868,7 +2379,9 @@ export class ShellGPTOrchestrator extends EventEmitter {
             requestId,
             route,
             prompt: params.prompt,
-            instructions: `${policy.canonicalText}\n\n## Available Skills\n${activeSkillsSummary}`,
+            instructions: fullProjectInstructions,
+            canonicalContext,
+            conversationHistory,
             sessionId,
             readOnly: isPlanOnly,
             delegatedOutcomes,
@@ -1932,7 +2445,15 @@ export class ShellGPTOrchestrator extends EventEmitter {
             hadRecoverableFailure = true;
             const completedEffects = this.memory
               .getToolEffectsForRequest(requestId)
-              .filter((e) => e.status === 'completed' && e.sideEffectClass !== 'read');
+              .filter(
+                (e) =>
+                  (e.status === 'completed' ||
+                    e.status === 'COMPLETED' ||
+                    e.status === 'EFFECT_VERIFIED' ||
+                    e.status === 'UNKNOWN_EFFECT' ||
+                    e.status === 'RECONCILIATION_REQUIRED') &&
+                  e.sideEffectClass !== 'read',
+              );
             this.memory.transitionTaskState(
               requestId,
               'RECOVERING',
@@ -1987,6 +2508,8 @@ export class ShellGPTOrchestrator extends EventEmitter {
                   route: fallbackRoute,
                   prompt: recoveryPrompt,
                   instructions: policy.canonicalText,
+                  canonicalContext,
+                  conversationHistory,
                   sessionId,
                   readOnly: isPlanOnly,
                   delegatedOutcomes,
@@ -2065,7 +2588,32 @@ export class ShellGPTOrchestrator extends EventEmitter {
     // 14. Run tests
     recordStage('RUN_TESTS', `Verification status: ${verified ? 'verified' : 'diagnostic-only'}.`);
 
-    // 15. Summarize verified results
+    // 15. Summarize verified results & record honest verified routing telemetry
+    if (route.primaryBrain.startsWith('custom-api:') || route.primaryBrain.startsWith('local:')) {
+      const provId = route.primaryBrain.replace(/^(?:custom-api|local):/, '');
+      this.memory.recordRoutingOutcome({
+        providerId: provId,
+        model: route.activeModel,
+        taskType: detectedTaskType,
+        strategy: this.configManager.get().routing.modelStrategy,
+        success: !hadRecoverableFailure,
+        verified,
+        verificationSource: verified ? 'workspace-verification' : 'unverified-turn',
+        latencyMs: Date.now() - turnStartedAt,
+      });
+      if (verified) {
+        this.providers.recordRequestOutcome({
+          providerId: provId,
+          model: route.activeModel,
+          taskType: detectedTaskType,
+          strategy: this.configManager.get().routing.modelStrategy,
+          success: true,
+          verified: true,
+          verificationSource: 'workspace-verification',
+          latencyMs: Date.now() - turnStartedAt,
+        });
+      }
+    }
     recordStage('SUMMARIZE_VERIFIED_RESULTS', 'Prepared final response summary.');
 
     // 16. Persist session
@@ -2102,11 +2650,104 @@ export class ShellGPTOrchestrator extends EventEmitter {
     }
   }
 
+  public async runAutonomousTeam(
+    objective: string,
+    options: Partial<Omit<AgentTeamSpec, 'sessionId' | 'objective' | 'requestedBy' | 'availableAgents' | 'permissions'>> & {
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<AgentTeamResult> {
+    const [agy, codex, hermes] = await Promise.all([
+      this.antigravity.getStatus(),
+      this.codex.getStatus(),
+      this.hermes.getStatus(),
+    ]);
+    const route = await this.resolveRoute();
+    const customProviderId = route.primaryBrain.startsWith('custom-api:')
+      ? route.primaryBrain.split(':')[1]
+      : undefined;
+
+    const spec: AgentTeamSpec = {
+      sessionId: this.activeSession.id,
+      objective,
+      requestedBy: 'shellgpt-team-coordinator',
+      permissions: this.permissions.getMode(),
+      teamMode: options.teamMode,
+      retryBudget: options.retryBudget,
+      maxCostUsd: options.maxCostUsd,
+      includeArchitecture: options.includeArchitecture,
+      includeBackend: options.includeBackend,
+      includeFrontend: options.includeFrontend,
+      includeTesting: options.includeTesting,
+      includeSecurityReview: options.includeSecurityReview,
+      allowedPaths: options.allowedPaths,
+      validationCommands: options.validationCommands,
+      availableAgents: {
+        antigravity: agy.installed && agy.authenticated,
+        codex: codex.installed && codex.authenticated,
+        hermes: hermes.installed && hermes.authenticated,
+        customProviderId,
+      },
+    };
+
+    return this.teamCoordinator.executeTeam(
+      spec,
+      async (task, worktreeDir) => {
+        const scopedTask = worktreeDir ? { ...task, scope: `${task.scope} (worktree=${worktreeDir})` } : task;
+        return this.executeDelegatedEnvelope(scopedTask, options.signal);
+      },
+      options.signal,
+      (taskId, state, reason) => {
+        this.memory.transitionTaskState(taskId, state as PersistedTaskState, reason);
+      },
+    );
+  }
+
+  public getTeamStatus(): TeamControlSnapshot {
+    return this.teamCoordinator.getStatusSnapshot();
+  }
+
+  public pauseTeamDispatch(): { paused: boolean; notice: string } {
+    return this.teamCoordinator.pauseDispatch();
+  }
+
+  public resumeTeamDispatch(): { paused: boolean; notice: string } {
+    return this.teamCoordinator.resumeDispatch();
+  }
+
+  public reprioritizeTeamTask(taskId: string, priority: number): boolean {
+    const ok = this.teamCoordinator.reprioritizePendingTask(taskId, priority);
+    if (ok) this.memory.updateTaskControl(taskId, { priority });
+    return ok;
+  }
+
+  public modifyTeamTask(taskId: string, newObjective: string): boolean {
+    const ok = this.teamCoordinator.modifyPendingTask(taskId, newObjective);
+    if (ok) this.memory.updateTaskControl(taskId, { objective: newObjective });
+    return ok;
+  }
+
+  public cancelTeamRun(): boolean {
+    const cancelled = this.teamCoordinator.cancelTeam();
+    for (const t of this.teamCoordinator.getStatusSnapshot().plannedTasks) {
+      this.memory.updateTaskControl(t.taskId, { cancellationRequested: true });
+    }
+    return cancelled;
+  }
+
+  public listTeamRoles() {
+    return {
+      roles: Object.values(BUILTIN_WORKER_ROLES),
+      aliases: TEAM_ROLE_ALIASES,
+    };
+  }
+
   private async executeOnSelectedBrain(params: {
     requestId?: string;
     route: RouteDecision;
     prompt: string;
     instructions: string;
+    canonicalContext?: CanonicalContextEnvelope;
+    conversationHistory?: ChatMessage[];
     sessionId: string;
     readOnly: boolean;
     delegatedOutcomes: TaskExecutionOutcome[];
@@ -2116,6 +2757,10 @@ export class ShellGPTOrchestrator extends EventEmitter {
   }): Promise<string> {
     const { route } = params;
     const reqId = params.requestId || `req_${crypto.randomUUID().slice(0, 8)}`;
+    const brief = params.canonicalContext
+      ? this.contextEngine.toAgentTransferBrief(params.canonicalContext, route.primaryBrain)
+      : '';
+    const enrichedPrompt = brief ? `${brief}\n\n${params.prompt}` : params.prompt;
 
     if (route.mode === 'MODE_B_ANTIGRAVITY_PRIMARY') {
       const res = await this.executeWithCircuitBreaker(
@@ -2123,7 +2768,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         async () => {
           const out = await this.antigravity.executeTask({
             taskId: params.requestId,
-            prompt: params.prompt,
+            prompt: enrichedPrompt,
             systemInstructions: params.instructions,
             model: route.activeModel,
             readOnly: params.readOnly,
@@ -2173,7 +2818,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
         async () => {
           const out = await this.codex.executeTask({
             taskId: params.requestId,
-            prompt: params.prompt,
+            prompt: enrichedPrompt,
             systemInstructions: params.instructions,
             model: route.activeModel,
             readOnly: params.readOnly,
@@ -2224,7 +2869,7 @@ export class ShellGPTOrchestrator extends EventEmitter {
             {
               taskId: reqId,
               sessionId: params.sessionId,
-              prompt: params.prompt,
+              prompt: enrichedPrompt,
               systemInstructions: params.instructions,
               model: route.activeModel,
               readOnly: params.readOnly,
@@ -2244,6 +2889,27 @@ export class ShellGPTOrchestrator extends EventEmitter {
         },
         { signal: params.signal },
       );
+      for (const del of res.delegationRequests) {
+        if (!route.supportingAgents.includes(del.targetAgent) || this.isCircuitOpen(del.targetAgent)) {
+          continue;
+        }
+        const env = this.instructions.createDelegationEnvelope({
+          parentSessionId: params.sessionId,
+          parentId: params.requestId,
+          requestedBy: 'hermes',
+          assignedTo: del.targetAgent,
+          role: del.targetAgent === 'antigravity' ? 'Architect' : 'Backend Engineer',
+          objective: del.objective,
+          scope: del.scope,
+          allowedPaths: del.allowedFiles,
+          permissions: this.permissions.getMode(),
+          validationCommands: del.verificationCommands,
+          readOnly: params.readOnly,
+          depth: 1,
+        });
+        const outcome = await this.executeDelegatedEnvelope(env, params.signal);
+        params.delegatedOutcomes.push(outcome);
+      }
       return res.responseText;
     }
 
@@ -2480,10 +3146,19 @@ export class ShellGPTOrchestrator extends EventEmitter {
         },
       ];
 
-      const conversation: ChatMessage[] = [
-        { role: 'system', content: params.instructions },
-        { role: 'user', content: params.prompt },
-      ];
+      const effectiveToolset: ToolsetProfileName = params.readOnly
+        ? 'read-only'
+        : this.activeToolset;
+      const allowedToolNames = new Set(BUILTIN_TOOLSETS[effectiveToolset].tools);
+      const activeTools = controllerTools.filter((t) => allowedToolNames.has(t.name));
+
+      const conversation: ChatMessage[] =
+        params.conversationHistory && params.conversationHistory.length > 0
+          ? [...params.conversationHistory, { role: 'user', content: params.prompt }]
+          : [
+              { role: 'system', content: params.instructions },
+              { role: 'user', content: params.prompt },
+            ];
       const toolOutputsSummary: string[] = [];
       let finalText = '';
       const MAX_TOOL_ROUNDS = 8;
@@ -2492,29 +3167,77 @@ export class ShellGPTOrchestrator extends EventEmitter {
         if (params.signal?.aborted) {
           throw new DOMException('Aborted during tool loop', 'AbortError');
         }
-        const gen = await this.executeWithCircuitBreaker(
-          route.primaryBrain,
-          () =>
-            provider.stream(
-              {
-                requestId: `${reqId}_r${round}`,
-                model: route.activeModel,
-                messages: conversation,
-                tools: controllerTools,
-                signal: params.signal,
-              },
-              (delta) => {
-                if (delta.text) params.onStreamChunk?.(delta.text);
-              },
-            ),
-          {
-            signal: params.signal,
-            canRetry: () =>
-              !this.memory
-                .getToolEffectsForRequest(reqId)
-                .some((e) => e.status === 'completed' && e.sideEffectClass !== 'read'),
-          },
-        );
+        const callStartedAt = Date.now();
+        let gen;
+        try {
+          gen = await this.executeWithCircuitBreaker(
+            route.primaryBrain,
+            () =>
+              provider.stream(
+                {
+                  requestId: `${reqId}_r${round}`,
+                  model: route.activeModel,
+                  messages: conversation,
+                  tools: activeTools,
+                  signal: params.signal,
+                },
+                (delta) => {
+                  if (delta.text) params.onStreamChunk?.(delta.text);
+                },
+              ),
+            {
+              signal: params.signal,
+                canRetry: () =>
+                  !this.memory
+                    .getToolEffectsForRequest(reqId)
+                    .some(
+                      (e) =>
+                        (e.status === 'completed' ||
+                          e.status === 'COMPLETED' ||
+                          e.status === 'EFFECT_VERIFIED' ||
+                          e.status === 'UNKNOWN_EFFECT' ||
+                          e.status === 'RECONCILIATION_REQUIRED') &&
+                        e.sideEffectClass !== 'read',
+                    ),
+            },
+          );
+          const latencyMs = Date.now() - callStartedAt;
+          this.providers.recordRequestOutcome({
+            providerId: provider.id,
+            model: route.activeModel,
+            strategy: this.configManager.get().routing.modelStrategy,
+            success: true,
+            latencyMs,
+          });
+          this.memory.recordProviderUsage({
+            sessionId: params.sessionId,
+            provider: provider.id,
+            model: route.activeModel,
+            inputTokens: gen.usage.inputTokens,
+            outputTokens: gen.usage.outputTokens,
+            costUsd: gen.usage.estimatedCostUsd,
+            measurementType: gen.usage.measurementType,
+          });
+          this.telemetry.recordSpan(`provider.stream:${provider.id}`, {
+            providerId: provider.id,
+            model: route.activeModel,
+            round,
+            latencyMs,
+          });
+        } catch (provErr) {
+          const msg = (provErr as Error).message || String(provErr);
+          const statusMatch = /HTTP\s+(\d{3})/.exec(msg);
+          this.providers.recordRequestOutcome({
+            providerId: provider.id,
+            model: route.activeModel,
+            strategy: this.configManager.get().routing.modelStrategy,
+            success: false,
+            latencyMs: Date.now() - callStartedAt,
+            statusCode: statusMatch ? Number(statusMatch[1]) : undefined,
+            error: msg,
+          });
+          throw provErr;
+        }
 
         if (gen.text) {
           finalText = gen.text;
@@ -2572,6 +3295,44 @@ export class ShellGPTOrchestrator extends EventEmitter {
                 ? 'external'
                 : 'read';
 
+          const idempotencyKey =
+            typeof parsedArgs.idempotency_key === 'string' && parsedArgs.idempotency_key.trim()
+              ? parsedArgs.idempotency_key.trim()
+              : crypto
+                  .createHash('sha256')
+                  .update(JSON.stringify({ reqId, tool: tc.name, args: parsedArgs }))
+                  .digest('hex')
+                  .slice(0, 32);
+
+          const priorEffect =
+            sideEffectClass !== 'read'
+              ? this.memory.getToolEffectByIdempotencyKey(idempotencyKey)
+              : undefined;
+          if (
+            priorEffect &&
+            (priorEffect.status === 'completed' ||
+              priorEffect.status === 'COMPLETED' ||
+              priorEffect.status === 'EFFECT_VERIFIED' ||
+              priorEffect.status === 'UNKNOWN_EFFECT' ||
+              priorEffect.status === 'RECONCILIATION_REQUIRED')
+          ) {
+            const dedupMsg = {
+              deduplicated: true,
+              priorStatus: priorEffect.status,
+              executionId: priorEffect.executionId,
+              note:
+                priorEffect.reconciledNote ||
+                `Skipped duplicate non-read execution because status is ${priorEffect.status}.`,
+            };
+            conversation.push({
+              role: 'tool',
+              name: tc.name,
+              toolCallId: executionId,
+              content: JSON.stringify(dedupMsg),
+            });
+            continue;
+          }
+
           this.memory.recordToolEffect({
             executionId,
             requestId: reqId,
@@ -2580,9 +3341,15 @@ export class ShellGPTOrchestrator extends EventEmitter {
             toolName: tc.name,
             args: parsedArgs,
             sideEffectClass,
-            status: 'started',
+            status: 'PENDING',
+            idempotencyKey,
+            outputSummary:
+              typeof parsedArgs.path === 'string'
+                ? JSON.stringify({ targetPath: parsedArgs.path })
+                : undefined,
           });
 
+          let enteredExecution = false;
           try {
             const schema = NATIVE_TOOL_SCHEMAS[tc.name as keyof typeof NATIVE_TOOL_SCHEMAS];
             if (schema) {
@@ -2614,6 +3381,23 @@ export class ShellGPTOrchestrator extends EventEmitter {
                 parsedArgs = { ...parsedArgs, ...h.overwrite };
               }
             }
+
+            enteredExecution = true;
+            this.memory.recordToolEffect({
+              executionId,
+              requestId: reqId,
+              sessionId: params.sessionId,
+              taskId: params.requestId,
+              toolName: tc.name,
+              args: parsedArgs,
+              sideEffectClass,
+              status: 'STARTED',
+              idempotencyKey,
+              outputSummary:
+                typeof parsedArgs.path === 'string'
+                  ? JSON.stringify({ targetPath: parsedArgs.path })
+                  : undefined,
+            });
 
             let toolResultData: unknown = {};
 
@@ -2852,6 +3636,31 @@ export class ShellGPTOrchestrator extends EventEmitter {
               params.signal,
             );
 
+            let lifecycleNote = 'PENDING -> STARTED -> completed';
+            if (sideEffectClass === 'write' && typeof parsedArgs.path === 'string' && parsedArgs.path) {
+              const targetAbs = path.resolve(this.workspaceDir, String(parsedArgs.path));
+              const existsOnDisk = fs.existsSync(targetAbs);
+              const verified = tc.name === 'delete_file' ? !existsOnDisk : existsOnDisk;
+              this.memory.recordToolEffect({
+                executionId,
+                requestId: reqId,
+                sessionId: params.sessionId,
+                taskId: params.requestId,
+                toolName: tc.name,
+                args: parsedArgs,
+                sideEffectClass,
+                status: 'EFFECT_VERIFIED',
+                idempotencyKey,
+                outputSummary: JSON.stringify(toolResultData).slice(0, 400),
+                reconciledNote: verified
+                  ? `Verified disk effect at ${parsedArgs.path}`
+                  : `Post-write check could not confirm disk state for ${parsedArgs.path}`,
+              });
+              lifecycleNote = verified
+                ? `PENDING -> STARTED -> EFFECT_VERIFIED (${parsedArgs.path}) -> completed`
+                : `PENDING -> STARTED -> completed (disk check unconfirmed for ${parsedArgs.path})`;
+            }
+
             this.memory.recordToolEffect({
               executionId,
               requestId: reqId,
@@ -2861,7 +3670,9 @@ export class ShellGPTOrchestrator extends EventEmitter {
               args: parsedArgs,
               sideEffectClass,
               status: 'completed',
+              idempotencyKey,
               outputSummary: JSON.stringify(toolResultData).slice(0, 400),
+              reconciledNote: lifecycleNote,
             });
             this.memory.recordToolEvent({
               sessionId: params.sessionId,
@@ -2897,6 +3708,18 @@ export class ShellGPTOrchestrator extends EventEmitter {
             });
           } catch (toolErr) {
             const errMsg = (toolErr as Error).message || String(toolErr);
+            const wasCancelled =
+              Boolean(params.signal?.aborted) ||
+              (toolErr instanceof Error && toolErr.name === 'AbortError');
+            const failureStatus = !enteredExecution
+              ? wasCancelled
+                ? 'CANCELLED'
+                : 'FAILED'
+              : sideEffectClass === 'external' || (sideEffectClass === 'write' && wasCancelled)
+                ? 'UNKNOWN_EFFECT'
+                : wasCancelled
+                  ? 'CANCELLED'
+                  : 'failed';
             this.memory.recordToolEffect({
               executionId,
               requestId: reqId,
@@ -2905,8 +3728,13 @@ export class ShellGPTOrchestrator extends EventEmitter {
               toolName: tc.name,
               args: parsedArgs,
               sideEffectClass,
-              status: 'failed',
+              status: failureStatus,
+              idempotencyKey,
               outputSummary: errMsg.slice(0, 400),
+              reconciledNote:
+                failureStatus === 'UNKNOWN_EFFECT'
+                  ? `Interrupted or failed mid-execution for ${sideEffectClass} tool "${tc.name}"; side effect uncertain until reconciled.`
+                  : undefined,
             });
             this.memory.recordToolEvent({
               sessionId: params.sessionId,
@@ -2942,6 +3770,95 @@ export class ShellGPTOrchestrator extends EventEmitter {
     }
 
     throw new Error(`Unsupported route mode: ${route.mode}`);
+  }
+
+  public async exportRedactedDiagnostics(outPath?: string): Promise<{
+    outPath: string;
+    redacted: true;
+    excludedSensitiveArtifacts: string[];
+    bundle: Record<string, unknown>;
+  }> {
+    const [runtimeReport, mcpDoctor, reaDoctor] = await Promise.all([
+      this.runtimeRegistry.discover({ refresh: false }),
+      this.mcp.runDoctor(),
+      this.rea.runDoctor(),
+    ]);
+    return this.telemetry.exportDiagnostics({
+      outPath,
+      redactedConfig: this.configManager.getEffectiveRedacted(),
+      runtimeReport,
+      doctorSummary: {
+        memory: this.memory.getMemoryStats(),
+        mcpServers: mcpDoctor,
+        rea: reaDoctor,
+      },
+    });
+  }
+
+  private reconcileStartupEffects(recoveredTasks: PersistedTaskRecord[]): number {
+    const recoveredTaskIds = new Set(recoveredTasks.map((t) => t.taskId));
+    const uncertain = this.memory.getUncertainToolEffects();
+    let count = 0;
+    for (const eff of uncertain) {
+      if (eff.status === 'RECONCILIATION_REQUIRED' || eff.status === 'UNKNOWN_EFFECT') {
+        continue;
+      }
+      const task = eff.taskId ? this.memory.getTaskRecord(eff.taskId) : undefined;
+      const taskStillLive =
+        task &&
+        task.pid === process.pid &&
+        (task.state === 'RUNNING' || task.state === 'VERIFYING' || task.state === 'QUEUED');
+      if (taskStillLive && !recoveredTaskIds.has(task.taskId)) {
+        continue;
+      }
+
+      if (eff.sideEffectClass === 'read') {
+        if (
+          this.memory.reconcileToolEffect(
+            eff.executionId,
+            'FAILED',
+            'Interrupted read-only tool call from prior process; safe to retry.',
+          )
+        ) {
+          count += 1;
+        }
+        continue;
+      }
+
+      if (eff.sideEffectClass === 'write') {
+        let targetPath: string | undefined;
+        try {
+          const meta = JSON.parse(eff.outputSummary || '{}') as { targetPath?: string };
+          if (meta.targetPath) targetPath = meta.targetPath;
+        } catch {
+          // Ignore malformed pre-crash summary
+        }
+        let diskExists = false;
+        if (targetPath && this.permissions.isPathWithinWorkspace(targetPath)) {
+          diskExists = fs.existsSync(path.resolve(this.workspaceDir, targetPath));
+        }
+        const note = targetPath
+          ? diskExists
+            ? `Prior process exited mid-write for "${targetPath}"; file exists on disk — inspect contents before retrying.`
+            : `Prior process exited mid-write for "${targetPath}"; file missing or incomplete on disk.`
+          : `Prior process exited mid-write for "${eff.toolName}"; inspect workspace diff before retrying.`;
+        if (this.memory.reconcileToolEffect(eff.executionId, 'RECONCILIATION_REQUIRED', note)) {
+          count += 1;
+        }
+        continue;
+      }
+
+      if (
+        this.memory.reconcileToolEffect(
+          eff.executionId,
+          'RECONCILIATION_REQUIRED',
+          `Prior process exited during external tool "${eff.toolName}"; external outcome uncertain — reconcile manually before retrying.`,
+        )
+      ) {
+        count += 1;
+      }
+    }
+    return count;
   }
 }
 

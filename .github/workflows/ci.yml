@@ -8,7 +8,11 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,9 +21,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run ShellGPT TypeScript Build Verification
+      - name: Install Node Dependencies
+        run: npm ci
+      - name: Run ShellGPT TypeScript Build & Typecheck
         run: npm run build
-      - name: Run ShellGPT TypeScript Unit, Integration, and E2E Tests
+      - name: Run ShellGPT Full Test Suite (Unit, Integration, E2E, Security, Compatibility)
         run: npm test
       - name: Run Preserved Python Gateway & Bridge Unit Tests
         run: npm run test:python
+      - name: Cross-Platform CLI & Runtime Smoke Checks
+        run: |
+          node --no-warnings ./bin/bootstrap.mjs --version
+          node --no-warnings ./apps/cli/src/index.ts doctor --json
+          node --no-warnings ./apps/cli/src/index.ts runtime list --json
+          node --no-warnings ./apps/cli/src/index.ts setup --dry-run --json
+          node --no-warnings ./apps/cli/src/index.ts runtime repair antigravity --dry-run --json
+          node --no-warnings ./apps/cli/src/index.ts verify live --dry-run --json
+          node --no-warnings ./apps/cli/src/index.ts palette --json
+          node --no-warnings ./apps/cli/src/index.ts benchmark routing --json
+          node --no-warnings ./apps/cli/src/index.ts upstream check
+          node --no-warnings ./apps/cli/src/index.ts compat validate
+      - name: Verify Packaging & Release Artifact Manifest
+        if: matrix.os == 'ubuntu-latest'
+        run: node --no-warnings ./scripts/release-artifacts.ts --check

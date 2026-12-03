@@ -5,8 +5,13 @@ import * as crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import YAML from 'yaml';
+import writeFileAtomic from 'write-file-atomic';
 import { ClaudeConfigCompatibilityEngine, CompatibilityModeSchema } from '../../claude-compat/src/index.ts';
-import { RoutingStrategySchema } from '../../router/src/index.ts';
+import {
+  RoutingStrategySchema,
+  RoutingTaskTypeSchema,
+  DataClassificationSchema,
+} from '../../router/src/index.ts';
 
 export const ExecutionModeSchema = z.enum(['ask', 'plan', 'edit', 'agent', 'review', 'auto']);
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
@@ -80,6 +85,8 @@ export const CredentialProfileSchema = z.object({
   budgetLimitUsd: z.number().nonnegative().optional(),
   spentUsd: z.number().nonnegative().default(0),
   allowFailover: z.boolean().default(false),
+  expiresAt: z.string().optional(),
+  rotatedAt: z.string().optional(),
   lastHealthOk: z.boolean().optional(),
   lastHealthCheckAt: z.string().optional(),
   lastError: z.string().optional(),
@@ -110,10 +117,13 @@ export const ProviderProfileSchema = z.object({
   budgetLimitUsd: z.number().nonnegative().optional(),
   billable: z.boolean().default(true),
   dataSharingAllowed: z.boolean().default(true),
+  allowedDataClassifications: z.array(DataClassificationSchema).optional(),
   headers: z.record(z.string(), z.string()).optional(),
   capabilities: z.array(z.string()).default([]),
   capabilityMatrix: ProviderCapabilityFlagsSchema.optional(),
   costPerMillion: z.number().nonnegative().optional(),
+  useResponsesApi: z.boolean().optional(),
+  manualModels: z.array(z.string()).optional(),
 });
 export type ProviderProfile = z.infer<typeof ProviderProfileSchema>;
 
@@ -139,7 +149,7 @@ export const ShellGPTConfigSchema = z.object({
       theme: z.enum(['dark', 'light', 'custom', 'accessible']).default('dark'),
       streaming: z.boolean().default(true),
       defaultPermissionMode: PermissionModeSchema.default('ask'),
-      outputStyle: z.enum(['compact', 'standard', 'verbose', 'json']).default('standard'),
+      outputStyle: z.string().min(1).regex(/^[a-zA-Z0-9._-]+$/).default('standard'),
       vimMode: z.boolean().default(false),
       networkPolicy: z.enum(['allow', 'deny', 'allowlist']).default('allow'),
       allowedNetworkHosts: z.array(z.string()).default(['127.0.0.1', 'localhost']),
@@ -163,6 +173,7 @@ export const ShellGPTConfigSchema = z.object({
         .default('auto'),
       activeProviderId: z.string().optional(),
       activeModel: z.string().optional(),
+      activeCredentialProfileId: z.string().optional(),
       modelStrategy: RoutingStrategySchema.default('priority'),
       maxCostPerMillion: z.number().nonnegative().optional(),
       preferCustomApiWhenHealthy: z.boolean().default(true),
@@ -176,6 +187,16 @@ export const ShellGPTConfigSchema = z.object({
       circuitBreakerThreshold: z.number().int().positive().default(3),
       circuitBreakerResetMs: z.number().int().positive().default(60000),
       maxRetries: z.number().int().nonnegative().default(2),
+      dataClassificationDefault: DataClassificationSchema.default('internal'),
+      taskSpecializations: z
+        .record(
+          z.string(),
+          z.object({
+            providerId: z.string().optional(),
+            model: z.string().optional(),
+          }),
+        )
+        .default({}),
       providerPriority: z
         .array(z.string())
         .default([
@@ -212,6 +233,8 @@ export const ShellGPTConfigSchema = z.object({
       circuitBreakerThreshold: 3,
       circuitBreakerResetMs: 60000,
       maxRetries: 2,
+      dataClassificationDefault: 'internal',
+      taskSpecializations: {},
       providerPriority: [
         'asemprotic',
         'openai',
@@ -383,6 +406,14 @@ export const ShellGPTConfigSchema = z.object({
       }),
     )
     .default({}),
+  observability: z
+    .object({
+      otlpEnabled: z.boolean().default(false),
+      otlpEndpoint: z.string().url().optional(),
+    })
+    .default({
+      otlpEnabled: false,
+    }),
 });
 
 export type ShellGPTConfig = z.infer<typeof ShellGPTConfigSchema>;
@@ -612,7 +643,7 @@ export class SecretStore {
     const plaintext = Buffer.from(JSON.stringify(secrets), 'utf8');
     const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
-    fs.writeFileSync(
+    writeFileAtomic.sync(
       this.vaultPath,
       JSON.stringify({
         version: 1,
@@ -688,6 +719,7 @@ export class ConfigManager {
   private readonly homeDir: string;
   private readonly configPath: string;
   private config: ShellGPTConfig;
+  private readonly changeListeners: Array<(cfg: ShellGPTConfig) => void> = [];
   public readonly secrets: SecretStore;
 
   constructor(
@@ -747,6 +779,9 @@ export class ConfigManager {
     const globalProvidersRaw = this.readYamlIfExists(path.join(this.homeDir, '.shellgpt', 'providers.yaml'));
     const globalRoutingRaw = this.readYamlIfExists(path.join(this.homeDir, '.shellgpt', 'routing.yaml'));
 
+    const hermesImported = this.readYamlIfExists(
+      path.join(this.workspaceDir, '.shellgpt', 'hermes-import', 'config.yaml'),
+    );
     const projectRaw = this.readYamlIfExists(this.configPath);
     const projectProvidersRaw = this.readYamlIfExists(path.join(this.workspaceDir, '.shellgpt', 'providers.yaml'));
     const projectRoutingRaw = this.readYamlIfExists(path.join(this.workspaceDir, '.shellgpt', 'routing.yaml'));
@@ -767,6 +802,13 @@ export class ConfigManager {
         ...projectRoutingRaw,
       },
     };
+    if (
+      hermesImported &&
+      typeof hermesImported.model === 'string' &&
+      !(mergedRaw.routing as Record<string, unknown>).activeModel
+    ) {
+      (mergedRaw.routing as Record<string, unknown>).activeModel = hermesImported.model;
+    }
 
     const migrated = this.migrate(mergedRaw);
     const parsed = ShellGPTConfigSchema.parse(migrated);
@@ -1036,17 +1078,61 @@ export class ConfigManager {
     return true;
   }
 
+  public removeCredentialProfile(profileId: string): boolean {
+    if (!this.config.credentialProfiles[profileId]) return false;
+    this.update((cfg) => {
+      delete cfg.credentialProfiles[profileId];
+      if (cfg.routing.activeCredentialProfileId === profileId) {
+        cfg.routing.activeCredentialProfileId = undefined;
+      }
+      for (const p of Object.values(cfg.providers)) {
+        if (p.activeCredentialProfileId === profileId) {
+          p.activeCredentialProfileId = undefined;
+        }
+      }
+    });
+    return true;
+  }
+
+  public rotateCredentialProfileSecret(
+    profileId: string,
+    newSecretValue: string,
+    newSecretRef?: string,
+  ): boolean {
+    const existing = this.config.credentialProfiles[profileId];
+    if (!existing || existing.revoked) return false;
+    const refName = newSecretRef || existing.secretRef;
+    this.secrets.setSecret(refName, newSecretValue);
+    this.update((cfg) => {
+      cfg.credentialProfiles[profileId].secretRef = refName;
+      cfg.credentialProfiles[profileId].rotatedAt = new Date().toISOString();
+      cfg.credentialProfiles[profileId].lastError = undefined;
+    });
+    return true;
+  }
+
+  public onChange(listener: (cfg: ShellGPTConfig) => void): () => void {
+    this.changeListeners.push(listener);
+    return () => {
+      const idx = this.changeListeners.indexOf(listener);
+      if (idx >= 0) this.changeListeners.splice(idx, 1);
+    };
+  }
+
   public update(updater: (cfg: ShellGPTConfig) => void): ShellGPTConfig {
     updater(this.config);
     this.config = ShellGPTConfigSchema.parse(this.config);
     this.save();
+    for (const listener of this.changeListeners) {
+      listener(this.config);
+    }
     return this.config;
   }
 
   public save(): void {
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
     const yamlStr = YAML.stringify(this.config);
-    fs.writeFileSync(this.configPath, yamlStr, 'utf8');
+    writeFileAtomic.sync(this.configPath, yamlStr, { mode: 0o600 });
   }
 }
 

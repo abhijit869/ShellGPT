@@ -1,16 +1,11 @@
 #!/usr/bin/env node
-import { ClaudeConfigCompatibilityEngine, CompatibilityModeSchema, type EntryKind } from '../../../packages/claude-compat/src/index.ts';
-import { HermesCompatibilityBridge } from '@shellgpt/hermes-bridge';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import {
-  ShellGPTOrchestrator,
-  classifyExecutionError,
-} from '@shellgpt/core';
+import type { EntryKind } from '../../../packages/claude-compat/src/index.ts';
+import type { BenchmarkCategory } from '@shellgpt/core';
 import type { ExecutionMode, PermissionMode, ApiFormat } from '@shellgpt/config';
-import { BUILTIN_WORKER_ROLES, type WorkerRoleName } from '@shellgpt/agents';
-import { ShellGPTTerminalUI, renderTerminalMarkdown, THEMES } from './tui.ts';
+import type { SupportedRuntimeId, WorkerRoleName } from '@shellgpt/agents';
 
 export const SHELLGPT_VERSION = '1.0.0';
 
@@ -36,6 +31,9 @@ CORE COMMANDS:
   shellgpt version               Show ShellGPT and integrated runtime versions
   shellgpt help                  Display this command reference
   shellgpt doctor                Run comprehensive health diagnostics on all runtimes, providers, and MCP
+  shellgpt runtime list|discover|doctor|check <id>|repair <id> [--dry-run] [--yes]
+                                 Inspect 12-dimension readiness & safe repair plans for runtimes
+  shellgpt setup [runtime]       Run host-aware setup planner/wizard (--dry-run | --yes)
 
 PROVIDER COMMANDS:
   shellgpt provider list         List all configured LLM providers and endpoints
@@ -48,12 +46,16 @@ PROVIDER COMMANDS:
   shellgpt profile use <id>      Activate a credential profile for its provider
   shellgpt profile budget <id> <usd>
   shellgpt profile revoke|unrevoke <id>
-  shellgpt model list [provider] List available models
+  shellgpt model list|refresh|test|search|info [id]
+                                 Discover, refresh, search, or test provider and agent models
   shellgpt model use <model>     Set active model override
 
 AGENT & BRAIN COMMANDS:
   shellgpt brain <cmd>           Unified brain selector (auto | antigravity | codex | hermes | api | local | status | fallback | reset)
-  shellgpt route [explain]       Inspect or explain primary brain and model routing
+  shellgpt route [explain|strategy|priority|history|stats|reset-learning|health]
+                                 Inspect, configure, or explain brain and model routing
+  shellgpt index [build|status|search|refresh|clear]
+                                 Build, query, inspect, or clear local incremental repository index
   shellgpt agent list            List registered coding agents and worker roles
   shellgpt agent use <agent>     Pin primary brain (antigravity | codex | hermes | auto | custom | local)
   shellgpt agent status          Show detailed installation and authentication status
@@ -61,6 +63,7 @@ AGENT & BRAIN COMMANDS:
   shellgpt agent delegate <from> <to> <objective>
   shellgpt agent cancel <taskId> Cancel an active or tracked agent task
   shellgpt agent logs            Display recent agent execution logs
+  shellgpt team <objective>      Execute a dependency-aware autonomous agent team workflow
 
 MCP, HERMES & REA COMMANDS:
   shellgpt mcp list              List configured MCP servers
@@ -112,8 +115,12 @@ MANAGEMENT COMMANDS:
   shellgpt memory [stats|purge]  Inspect or purge SQLite session storage
   shellgpt security | redteam    Inspect active security kernel and isolation controls
   shellgpt verify [command]      Run lint/typecheck/test verification pipeline
+  shellgpt verify live [opts]    Run user-approved live acceptance checks (--dry-run | --yes)
   shellgpt permissions [mode]    View or update permission mode (read-only|ask|workspace-write|trusted-automation|sandbox)
-  shellgpt logs                  View redacted JSONL telemetry logs
+  shellgpt logs [agent|mcp]      View redacted JSONL telemetry logs (optionally filtered)
+  shellgpt diagnostics export [path] Export redacted diagnostics bundle
+  shellgpt palette [query]       Browse or fuzzy-search the 14-category command palette
+  shellgpt benchmark [startup|routing|tools] Run real reproducible latency benchmarks
   shellgpt usage                 Display observability and cost/token dashboard
   shellgpt update                Inspect local repository & runtime installation status
 
@@ -134,6 +141,7 @@ export async function runCli(
 ): Promise<CliResult> {
   const args = [...argv];
   let workspaceDir = options.workspaceDir || process.cwd();
+  let customConfigPath = options.customConfigPath;
   let jsonOutput = false;
   let promptFlag: string | undefined;
   let modeOverride: ExecutionMode | undefined;
@@ -149,6 +157,8 @@ export async function runCli(
       jsonOutput = true;
     } else if (a === '--workspace' && args[i + 1]) {
       workspaceDir = path.resolve(args[++i]);
+    } else if (a === '--config' && args[i + 1]) {
+      customConfigPath = path.resolve(args[++i]);
     } else if ((a === '-p' || a === '--prompt') && args[i + 1]) {
       promptFlag = args[++i];
     } else if (a === '--mode' && args[i + 1]) {
@@ -199,6 +209,7 @@ export async function runCli(
     }
   }
   if (earlyCommand === 'compat') {
+    const { ClaudeConfigCompatibilityEngine } = await import('../../../packages/claude-compat/src/index.ts');
     if (positional[1] === 'diff') {
       const engine = new ClaudeConfigCompatibilityEngine(workspaceDir);
       const diff = engine.diff();
@@ -221,6 +232,7 @@ export async function runCli(
   if (earlyCommand === 'import' || (earlyCommand === 'config' && positional[1])) {
     try {
       if (earlyCommand === 'import' && positional[1] === 'hermes') {
+        const { HermesCompatibilityBridge } = await import('@shellgpt/hermes-bridge');
         const flags = positional.slice(2);
         const dryRun = flags.includes('--dry-run');
         const homeFlagIdx = flags.indexOf('--hermes-home');
@@ -230,6 +242,9 @@ export async function runCli(
         const hasConflicts = report.operations.some((o) => o.status === 'conflict');
         return { exitCode: hasConflicts ? 1 : 0, stdout: JSON.stringify(report, null, 2) };
       }
+      const { ClaudeConfigCompatibilityEngine, CompatibilityModeSchema } = await import(
+        '../../../packages/claude-compat/src/index.ts'
+      );
       const engine = new ClaudeConfigCompatibilityEngine(workspaceDir);
       if (earlyCommand === 'import') {
         if (positional[1] !== 'claude') throw new Error('Usage: shellgpt import <claude|hermes> [--dry-run] [--project|--global] [--skills|--settings|--agents|--commands|--rules|--mcp]');
@@ -255,9 +270,23 @@ export async function runCli(
     } catch (error) { return { exitCode: 1, stdout: '', stderr: error instanceof Error ? error.message : 'Configuration command failed.' }; }
   }
 
+  const [
+    { ShellGPTOrchestrator, classifyExecutionError, runBenchmarks, runLiveAcceptance },
+    { ShellGPTTerminalUI },
+    { BUILTIN_WORKER_ROLES },
+    { RoutingStrategySchema },
+    { runInteractiveSetupWizard },
+  ] = await Promise.all([
+    import('@shellgpt/core'),
+    import('./tui.ts'),
+    import('@shellgpt/agents'),
+    import('@shellgpt/router'),
+    import('./setup-wizard.ts'),
+  ]);
+
   const orchestrator = new ShellGPTOrchestrator(
     workspaceDir,
-    options.customConfigPath,
+    customConfigPath,
   );
   if (permissionsOverride) {
     orchestrator.permissions.setMode(permissionsOverride);
@@ -334,6 +363,163 @@ export async function runCli(
       return {
         exitCode: 0,
         stdout: `Initialized ShellGPT workspace in ${path.join(workspaceDir, '.shellgpt')} (config, instructions, rules, agents, commands, skills, workflows, hooks, plugins).`,
+      };
+    }
+
+    if (cmd === 'runtime') {
+      const validIds: SupportedRuntimeId[] = ['antigravity', 'codex', 'hermes', 'claude', 'rea'];
+      const refresh = positional.includes('--refresh');
+      if (!sub || sub === 'list' || sub === 'discover' || sub === 'doctor') {
+        const report = await orchestrator.runtimeRegistry.discover({
+          refresh: sub === 'discover' || refresh,
+          probeNetwork: sub === 'discover' || sub === 'doctor',
+        });
+        if (jsonOutput) {
+          return { exitCode: 0, stdout: JSON.stringify(report, null, 2) };
+        }
+        const lines = [
+          `# ShellGPT Runtime Discovery (${report.cached ? 'cached' : 'fresh'} @ ${report.checkedAt})`,
+          `- **Environment**: platform=${report.sandbox.platform} (${report.sandbox.arch}), container=${report.sandbox.isContainer}, wsl=${report.sandbox.isWsl}, bwrap=${report.sandbox.bwrapOperational}, unshare_net=${report.sandbox.unshareNetOperational}`,
+          `- **Outbound Network**: ${report.networkAvailable ? 'available' : 'blocked/offline'}`,
+          '',
+          ...report.runtimes.map((r) => {
+            const d = r.dimensions;
+            return [
+              `## ${r.displayName} (\`${r.runtimeId}\`) — **${r.state}**`,
+              `- Binary: discovered=${d.binaryDiscovered}, executable=${d.binaryExecutable}, version=${d.versionDetected ?? 'none'}, path=${r.binaryPath ?? 'none'}`,
+              `- Readiness: protocol=${d.protocolCompatible}, config=${d.configurationAvailable}, auth=${d.authenticationConfirmed}, sandbox=${d.sandboxCompatible}, network=${d.networkAvailable}`,
+              `- Live Verification: session=${d.sessionCreationVerified}, inference=${d.liveInferenceVerified}, tools=${d.toolInvocationVerified}, delegation=${d.delegationVerified}`,
+              `- Diagnostic: ${r.diagnostic}`,
+              ...(r.remediation.length > 0 ? [`- Remediation: ${r.remediation.join(' | ')}`] : []),
+            ].join('\n');
+          }),
+        ];
+        return { exitCode: 0, stdout: lines.join('\n') };
+      }
+      if (sub === 'check') {
+        const target = positional[2] as SupportedRuntimeId | undefined;
+        if (!target || !validIds.includes(target)) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `Usage: shellgpt runtime check <${validIds.join('|')}>`,
+          };
+        }
+        const rec = await orchestrator.runtimeRegistry.checkRuntime(target, {
+          refresh: true,
+          probeNetwork: true,
+        });
+        if (!rec) {
+          return { exitCode: 1, stdout: '', stderr: `Runtime "${target}" is not registered.` };
+        }
+        if (jsonOutput) {
+          return { exitCode: 0, stdout: JSON.stringify(rec, null, 2) };
+        }
+        return {
+          exitCode: 0,
+          stdout: [
+            `# Runtime Check: ${rec.displayName} (${rec.runtimeId})`,
+            `- **State**: \`${rec.state}\``,
+            `- **Diagnostic**: ${rec.diagnostic}`,
+            `- **Dimensions**: ${JSON.stringify(rec.dimensions)}`,
+            ...(rec.remediation.length > 0 ? [`- **Remediation**: ${rec.remediation.join(' | ')}`] : []),
+          ].join('\n'),
+        };
+      }
+      if (sub === 'repair') {
+        const target = positional.slice(2).find((a) => !a.startsWith('--')) as SupportedRuntimeId | undefined;
+        if (!target || !validIds.includes(target)) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `Usage: shellgpt runtime repair <${validIds.join('|')}> [--dry-run] [--yes]`,
+          };
+        }
+        const dryRun = positional.includes('--dry-run');
+        const approved = positional.includes('--yes');
+        const checkResult = await orchestrator.runtimeRegistry.checkRuntime(target, {
+          refresh: true,
+          probeNetwork: true,
+        });
+        const repairRes = await orchestrator.setupManager.repairRuntime(target, {
+          dryRun,
+          approved,
+          probeNetwork: true,
+          checkResult,
+        });
+        return {
+          exitCode: repairRes.status === 'denied' ? 1 : 0,
+          stdout: jsonOutput
+            ? JSON.stringify(repairRes, null, 2)
+            : [
+                `# Runtime Repair (${repairRes.target}) — status=${repairRes.status} (detected=${repairRes.detectedState})`,
+                repairRes.diagnostic,
+                ...repairRes.actions.map((a) => `- Action: ${a}`),
+                ...(repairRes.manualAuthInstructions.length > 0
+                  ? ['', '## Manual Authentication Steps', ...repairRes.manualAuthInstructions]
+                  : []),
+              ].join('\n'),
+        };
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Usage: shellgpt runtime <list|discover|doctor|check <id>|repair <id>>',
+      };
+    }
+
+    if (cmd === 'setup') {
+      const flags = new Set(positional.slice(1).filter((a) => a.startsWith('--')));
+      const nonFlags = positional.slice(1).filter((a) => !a.startsWith('--'));
+      const validTargets = ['all', 'antigravity', 'codex', 'hermes', 'claude', 'rea'];
+      const targetArg = nonFlags[0] as SupportedRuntimeId | 'all' | undefined;
+      if (targetArg && !validTargets.includes(targetArg)) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `Usage: shellgpt setup [${validTargets.join('|')}] [--dry-run] [--yes]`,
+        };
+      }
+
+      const dryRun = flags.has('--dry-run');
+      const approved = flags.has('--yes');
+      const nonInteractive = flags.has('--non-interactive') || jsonOutput || !process.stdin.isTTY;
+
+      if (!targetArg && !dryRun && !nonInteractive) {
+        const wiz = await runInteractiveSetupWizard(orchestrator);
+        return { exitCode: wiz.completed ? 0 : 1, stdout: wiz.summary };
+      }
+
+      const target = targetArg || 'all';
+      const result = await orchestrator.setupManager.executeSetup(target, {
+        dryRun,
+        approved,
+        probeNetwork: true,
+      });
+
+      if (jsonOutput) {
+        return {
+          exitCode: result.status === 'denied' ? 1 : 0,
+          stdout: JSON.stringify(result, null, 2),
+        };
+      }
+
+      const lines = [
+        `# ShellGPT Setup (${result.target}) — ${result.status.toUpperCase()}`,
+        `- **Environment**: ${result.plan.environment.environmentKind} (${result.plan.environment.os}/${result.plan.environment.arch})`,
+        `- **Package Managers**: ${result.plan.environment.packageManagers.map((p) => p.name).join(', ') || 'none detected'}`,
+        `- **Network**: ${result.plan.environment.network.detail}`,
+        `- **Diagnostic**: ${result.diagnostic}`,
+        ...(result.plan.blockerReasons.length > 0
+          ? [`- **Blockers**: ${result.plan.blockerReasons.join(' | ')}`]
+          : []),
+        ``,
+        `## Host-Side Setup Instructions`,
+        ...result.plan.hostSideInstructions,
+      ];
+      return {
+        exitCode: result.status === 'denied' ? 1 : 0,
+        stdout: lines.join('\n'),
       };
     }
 
@@ -536,18 +722,19 @@ export async function runCli(
           return {
             exitCode: 1,
             stdout: '',
-            stderr: 'Usage: shellgpt profile add <id> <providerId> <secretRef> [priority] [budgetUsd]',
+            stderr: 'Usage: shellgpt profile add <id> <providerId> <secretRef> [priority] [budgetUsd] [--expires <iso>] [--failover]',
           };
         }
         const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
-        const invalidNum = slashRes.output.includes('finite numbers');
+        const invalidArg =
+          slashRes.output.includes('finite numbers') || slashRes.output.includes('Invalid --expires');
         return {
-          exitCode: invalidNum ? 1 : 0,
-          stdout: invalidNum ? '' : slashRes.output,
-          stderr: invalidNum ? slashRes.output : undefined,
+          exitCode: invalidArg ? 1 : 0,
+          stdout: invalidArg ? '' : slashRes.output,
+          stderr: invalidArg ? slashRes.output : undefined,
         };
       }
-      if ((sub === 'use' || sub === 'revoke' || sub === 'unrevoke') && positional[2]) {
+      if ((sub === 'use' || sub === 'revoke' || sub === 'unrevoke' || sub === 'remove' || sub === 'rm') && positional[2]) {
         const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
         const failed = slashRes.output.includes('not found') || (sub === 'use' && slashRes.output.includes('is revoked'));
         return {
@@ -565,14 +752,26 @@ export async function runCli(
           stderr: failed ? slashRes.output : undefined,
         };
       }
+      if (sub === 'rotate' && positional[2] && positional[3]) {
+        const ok = orchestrator.configManager.rotateCredentialProfileSecret(
+          positional[2],
+          positional[3],
+          positional[4],
+        );
+        return {
+          exitCode: ok ? 0 : 1,
+          stdout: ok ? `Rotated secret for credential profile "${positional[2]}".` : '',
+          stderr: ok ? undefined : `Cannot rotate profile "${positional[2]}" (not found or revoked).`,
+        };
+      }
       return {
         exitCode: 1,
         stdout: '',
-        stderr: 'Usage: shellgpt profile <list|add|use|budget|revoke|unrevoke>',
+        stderr: 'Usage: shellgpt profile <list|add|use|budget|revoke|unrevoke|rotate|remove>',
       };
     }
 
-    if (cmd === 'model') {
+    if (cmd === 'model' || cmd === 'models') {
       if (sub === 'use' && positional[2]) {
         const m = positional[2];
         orchestrator.configManager.update((cfg) => {
@@ -580,11 +779,76 @@ export async function runCli(
         });
         return { exitCode: 0, stdout: `Active model set to "${m}".` };
       }
-      const caps = await orchestrator.getAgentCapabilities();
-      const models = caps.flatMap((c) => c.availableModels.map((m) => `${c.id}/${m}`));
+      if (sub === 'refresh') {
+        const catalog = await orchestrator.providers.registry.listModels({
+          providerId: positional[2],
+          refresh: true,
+        });
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(catalog, null, 2)
+            : catalog.length > 0
+              ? catalog.map((m) => `${m.providerId}/${m.modelId} [${m.verificationStatus}] ctx=${m.contextCapacity ?? 'unknown'}`).join('\n')
+              : 'No configured or reachable models discovered across providers.',
+        };
+      }
+      if (sub === 'test') {
+        const targetArg = positional[2];
+        let providerId = targetArg;
+        let modelId = positional[3];
+        if (targetArg && targetArg.includes('/')) {
+          const idx = targetArg.indexOf('/');
+          providerId = targetArg.slice(0, idx);
+          modelId = targetArg.slice(idx + 1);
+        }
+        if (!providerId) {
+          const all = await orchestrator.providers.registry.listModels({ refresh: true });
+          return {
+            exitCode: 0,
+            stdout: jsonOutput
+              ? JSON.stringify(all, null, 2)
+              : `Tested discovery across configured providers: ${all.length} catalog entry/entries.`,
+          };
+        }
+        const testRes = await orchestrator.providers.registry.testModel(providerId, modelId);
+        return {
+          exitCode: testRes.ok ? 0 : 1,
+          stdout: jsonOutput ? JSON.stringify(testRes, null, 2) : testRes.diagnostic,
+          stderr: !jsonOutput && !testRes.ok ? testRes.diagnostic : undefined,
+        };
+      }
+      if (sub === 'search' && positional[2]) {
+        await orchestrator.providers.registry.listModels();
+        const hits = orchestrator.providers.registry.search(positional.slice(2).join(' '));
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(hits, null, 2)
+            : hits.map((m) => `${m.providerId}/${m.modelId} [${m.verificationStatus}] ctx=${m.contextCapacity ?? 'unknown'}`).join('\n') || 'No matching models found.',
+        };
+      }
+      if (sub === 'info' && positional[2]) {
+        await orchestrator.providers.registry.listModels();
+        const info = orchestrator.providers.registry.getInfo(positional[2]);
+        return {
+          exitCode: info ? 0 : 1,
+          stdout: info ? JSON.stringify(info, null, 2) : '',
+          stderr: info ? undefined : `Model "${positional[2]}" not found in registry.`,
+        };
+      }
+      const [caps, catalog] = await Promise.all([
+        orchestrator.getAgentCapabilities(),
+        orchestrator.providers.registry.listModels({ providerId: sub === 'list' ? positional[2] : undefined }),
+      ]);
+      const agentModels = caps.flatMap((c) => c.availableModels.map((m) => `${c.id}/${m}`));
+      const providerModels = catalog.map((m) => `${m.providerId}/${m.modelId}`);
+      const combined = Array.from(new Set([...agentModels, ...providerModels]));
       return {
         exitCode: 0,
-        stdout: jsonOutput ? JSON.stringify(models, null, 2) : models.join('\n'),
+        stdout: jsonOutput
+          ? JSON.stringify({ models: combined, catalog }, null, 2)
+          : combined.join('\n'),
       };
     }
 
@@ -621,6 +885,86 @@ export async function runCli(
         return {
           exitCode: 0,
           stdout: jsonOutput ? JSON.stringify(explained, null, 2) : `${explained.decision.reason}\n\n${explained.providerExplanation.summary}`,
+        };
+      }
+      if (sub === 'strategy') {
+        if (!positional[2]) {
+          const cur = orchestrator.configManager.get().routing.modelStrategy;
+          return {
+            exitCode: 0,
+            stdout: jsonOutput ? JSON.stringify({ strategy: cur, available: RoutingStrategySchema.options }) : `Strategy: ${cur}`,
+          };
+        }
+        const parsed = RoutingStrategySchema.safeParse(positional[2]);
+        if (!parsed.success) {
+          return { exitCode: 1, stdout: '', stderr: `Invalid strategy "${positional[2]}".` };
+        }
+        orchestrator.configManager.update((cfg) => {
+          cfg.routing.modelStrategy = parsed.data;
+        });
+        return { exitCode: 0, stdout: `Routing strategy set to "${parsed.data}".` };
+      }
+      if (sub === 'priority') {
+        if (!positional[2]) {
+          const cur = orchestrator.configManager.get().routing.providerPriority;
+          return { exitCode: 0, stdout: jsonOutput ? JSON.stringify(cur) : cur.join(' -> ') };
+        }
+        const nextOrder = positional.slice(2).join(',').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+        orchestrator.configManager.update((cfg) => {
+          cfg.routing.providerPriority = nextOrder;
+        });
+        return { exitCode: 0, stdout: `Provider priority updated: ${nextOrder.join(' -> ')}` };
+      }
+      if (sub === 'history') {
+        const persisted = orchestrator.memory.getRoutingOutcomes(50);
+        const live = orchestrator.providers.getRouteHistory(50);
+        const rows = persisted.length > 0 ? persisted : live;
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(rows, null, 2)
+            : rows
+                .map(
+                  (h) =>
+                    `[${h.timestamp}] ${h.providerId}/${h.model}: ok=${h.success}, verified=${Boolean(h.verified)} (${h.latencyMs}ms)`,
+                )
+                .join('\n') || 'No route history recorded.',
+        };
+      }
+      if (sub === 'stats') {
+        const sqlStats = orchestrator.memory.getRoutingStats();
+        const memStats = orchestrator.providers.getRoutingStats();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify({ persisted: sqlStats, live: memStats }, null, 2)
+            : (sqlStats.length > 0
+                ? sqlStats
+                    .map(
+                      (s) =>
+                        `${s.providerId}/${s.model} [${s.taskType}]: total=${s.totalCount}, ok=${s.successCount}, verified=${s.verifiedCount} (${Math.round(s.verifiedRate * 100)}%), avg=${s.avgLatencyMs}ms`,
+                    )
+                    .join('\n')
+                : 'No persisted routing statistics recorded.'),
+        };
+      }
+      if (sub === 'reset-learning') {
+        const res = orchestrator.resetRoutingLearning();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(res, null, 2)
+            : `Cleared adaptive routing learning (${res.removedRows} row(s) removed).`,
+        };
+      }
+      if (sub === 'health') {
+        const stats = orchestrator.providers.getCandidateHealth();
+        const health = await orchestrator.providers.checkAllHealth();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify({ stats, providers: health }, null, 2)
+            : health.map((h) => `${h.providerId}: healthy=${h.healthy}, latency=${h.latencyMs ?? 'unavailable'}ms`).join('\n'),
         };
       }
       const route = await orchestrator.resolveRoute();
@@ -745,9 +1089,52 @@ export async function runCli(
       }
     }
 
+    if (cmd === 'team') {
+      const subCmd = sub || '';
+      if (['status', 'roles', 'pause', 'resume', 'cancel', 'reprioritize', 'modify'].includes(subCmd)) {
+        const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
+        return { exitCode: 0, stdout: slashRes.output };
+      }
+      const modes = ['solo', 'pair', 'full', 'review', 'redteam', 'auto'] as const;
+      const explicitMode = modes.includes(subCmd as (typeof modes)[number])
+        ? (subCmd as (typeof modes)[number])
+        : undefined;
+      const objective = (explicitMode ? positional.slice(2) : positional.slice(1)).join(' ').trim();
+      if (!objective) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Usage: shellgpt team [solo|pair|full|review|redteam|auto] <objective>',
+        };
+      }
+      const teamRes = await orchestrator.runAutonomousTeam(objective, {
+        teamMode: explicitMode || 'auto',
+      });
+      return {
+        exitCode: 0,
+        stdout: jsonOutput
+          ? JSON.stringify(teamRes, null, 2)
+          : `Autonomous team (${teamRes.teamModeSelected}: ${teamRes.activatedRoles.join(', ')}) finished: allVerified=${teamRes.allVerified}, outcomes=${teamRes.outcomes.length}`,
+      };
+    }
+
     if (cmd === 'mcp') {
       if (sub === 'server') {
         await orchestrator.mcpServer.serveStdio();
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            process.stdin.off('end', done);
+            process.stdin.off('close', done);
+            process.off('SIGINT', done);
+            process.off('SIGTERM', done);
+            resolve();
+          };
+          process.stdin.once('end', done);
+          process.stdin.once('close', done);
+          process.once('SIGINT', done);
+          process.once('SIGTERM', done);
+          process.stdin.resume();
+        });
         return { exitCode: 0, stdout: '' };
       }
       const slashRes = await tui.handleSlashCommand(`/mcp ${positional.slice(1).join(' ')}`);
@@ -939,6 +1326,72 @@ export async function runCli(
     }
 
     if (cmd === 'verify') {
+      if (sub === 'live') {
+        const rest = positional.slice(2);
+        const runtimes: SupportedRuntimeId[] = [];
+        const providers: string[] = [];
+        let maxCostUsd: number | undefined;
+        let timeoutMs: number | undefined;
+        let liveWs: string | undefined;
+        let exportPath: string | undefined;
+        let dryRun = false;
+        let approved = false;
+
+        for (let i = 0; i < rest.length; i++) {
+          const tok = rest[i];
+          if (tok === '--dry-run') dryRun = true;
+          else if (tok === '--yes') approved = true;
+          else if (tok === '--runtime' && rest[i + 1]) {
+            for (const rt of rest[++i].split(',').map((s) => s.trim())) {
+              if (rt === 'all') {
+                runtimes.push('antigravity', 'codex', 'hermes', 'rea');
+              } else if (['antigravity', 'codex', 'hermes', 'claude', 'rea'].includes(rt)) {
+                runtimes.push(rt as SupportedRuntimeId);
+              }
+            }
+          } else if (tok === '--provider' && rest[i + 1]) {
+            providers.push(...rest[++i].split(',').map((s) => s.trim()).filter(Boolean));
+          } else if (tok === '--max-cost' && rest[i + 1]) {
+            maxCostUsd = Number(rest[++i]);
+          } else if (tok === '--timeout' && rest[i + 1]) {
+            timeoutMs = Number(rest[++i]);
+          } else if (tok === '--workspace' && rest[i + 1]) {
+            liveWs = path.resolve(rest[++i]);
+          } else if (tok === '--export' && rest[i + 1]) {
+            exportPath = rest[++i];
+          }
+        }
+
+        const report = await runLiveAcceptance(orchestrator, {
+          runtimes: runtimes.length > 0 ? Array.from(new Set(runtimes)) : undefined,
+          providers: providers.length > 0 ? providers : undefined,
+          maxCostUsd: Number.isFinite(maxCostUsd) ? maxCostUsd : undefined,
+          timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : undefined,
+          workspaceDir: liveWs,
+          dryRun,
+          approved,
+          exportPath,
+        });
+        const exitCode =
+          report.status === 'approval_required' || report.summary.failed > 0 ? 1 : 0;
+        return {
+          exitCode,
+          stdout: jsonOutput
+            ? JSON.stringify(report, null, 2)
+            : [
+                `# ShellGPT Live Verification (${report.status})`,
+                `- External Services: ${report.disclosure.externalServices.join(', ')}`,
+                `- Max Cost Limit: $${report.disclosure.estimatedMaxCostUsd.toFixed(2)} | Timeout: ${report.disclosure.timeoutMs}ms`,
+                `- Disposable Workspace: ${report.disclosure.disposableWorkspace}`,
+                `- Files To Create: ${report.disclosure.filesToCreate.join(', ')}`,
+                `- Summary: passed=${report.summary.passed}, failed=${report.summary.failed}, blocked=${report.summary.blocked}, skipped=${report.summary.skipped}`,
+                ...report.results.map((r) => `- **${r.target}** (${r.kind}): ${r.status} — ${r.diagnostic}`),
+                ...(report.exportedEvidencePath ? [`- Exported Redacted Evidence: ${report.exportedEvidencePath}`] : []),
+                `- Diagnostic: ${report.diagnostic}`,
+              ].join('\n'),
+        };
+      }
+
       const testCommand = positional.slice(1).join(' ') || undefined;
       const res = await orchestrator.toolkit.runVerificationPipeline({
         sessionId: orchestrator.getActiveSession().id,
@@ -947,6 +1400,56 @@ export async function runCli(
       return {
         exitCode: res.verified ? 0 : 1,
         stdout: JSON.stringify(res, null, 2),
+      };
+    }
+
+    if (cmd === 'index') {
+      if (!sub || sub === 'status') {
+        const st = orchestrator.repoIndex.status();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(st, null, 2)
+            : st.exists
+              ? `Index: ${st.indexPath}\nFiles: ${st.fileCount} (stale=${st.staleCount})\nBuilt: ${st.builtAt}`
+              : 'Repository index not built. Run `shellgpt index build`.',
+        };
+      }
+      if (sub === 'build' || sub === 'refresh') {
+        const force = argv.includes('--force');
+        const summary = orchestrator.repoIndex.build({ force });
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(summary, null, 2)
+            : `Indexed ${summary.fileCount} files (${summary.indexedCount} updated, ${summary.reusedCount} reused, ${summary.removedCount} removed) in ${summary.durationMs}ms.`,
+        };
+      }
+      if (sub === 'search') {
+        const query = positional.slice(2).join(' ').trim();
+        if (!query) {
+          return { exitCode: 1, stdout: '', stderr: 'Usage: shellgpt index search <query>' };
+        }
+        const hits = orchestrator.repoIndex.search(query, 15);
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(hits, null, 2)
+            : hits.map((h) => `${h.path} (score=${h.score}, symbols=${h.matchedSymbols.join(',') || 'none'})`).join('\n') ||
+              `No matches for "${query}".`,
+        };
+      }
+      if (sub === 'clear') {
+        const cleared = orchestrator.repoIndex.clear();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput ? JSON.stringify({ cleared }, null, 2) : cleared ? 'Repository index cleared.' : 'No repository index existed.',
+        };
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Unknown index subcommand "${sub}". Use: build | status | search | refresh | clear`,
       };
     }
 
@@ -989,9 +1492,17 @@ export async function runCli(
       };
     }
 
-    if (cmd === 'memory') {
-      const slashRes = await tui.handleSlashCommand(`/memory ${positional.slice(1).join(' ')}`);
+    if (cmd === 'memory' || cmd === 'remember' || cmd === 'output-style') {
+      const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
       return { exitCode: 0, stdout: slashRes.output };
+    }
+
+    if (cmd === 'plugins' && sub === 'marketplace' && jsonOutput) {
+      const compatMode = orchestrator.configManager.get().compatibility.mode;
+      const homeDir = path.dirname(orchestrator.configManager.getGlobalConfigDir());
+      const { discoverMarketplacePlugins } = await import('../../../packages/claude-compat/src/index.ts');
+      const entries = discoverMarketplacePlugins(orchestrator.workspaceDir, homeDir, compatMode);
+      return { exitCode: 0, stdout: JSON.stringify(entries, null, 2) };
     }
 
     if (cmd === 'skills' || cmd === 'plugins' || cmd === 'plugin' || cmd === 'hooks' || cmd === 'permissions' || cmd === 'security' || cmd === 'redteam') {
@@ -1000,12 +1511,66 @@ export async function runCli(
     }
 
     if (cmd === 'logs') {
-      const logs = orchestrator.telemetry.getRecentLogs(50);
+      const componentFilter = sub && sub !== 'all' ? sub : undefined;
+      const logs = orchestrator.telemetry.getRecentLogs(50, componentFilter);
       return {
         exitCode: 0,
         stdout: jsonOutput
           ? JSON.stringify(logs, null, 2)
           : logs.map((l) => `[${l.timestamp}] [${l.level}] [${l.component}] ${l.message}`).join('\n'),
+      };
+    }
+
+    if (cmd === 'diagnostics') {
+      if (!sub || sub === 'export') {
+        const exp = await orchestrator.exportRedactedDiagnostics(positional[2]);
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(exp, null, 2)
+            : `Exported redacted diagnostics bundle to ${exp.outPath}`,
+        };
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Usage: shellgpt diagnostics export [outPath]',
+      };
+    }
+
+    if (cmd === 'palette') {
+      const q = positional.slice(1).join(' ').trim();
+      const cats = tui.palette.getCategories();
+      const entries = q ? tui.palette.search(q, 20) : tui.palette.list();
+      return {
+        exitCode: 0,
+        stdout: jsonOutput
+          ? JSON.stringify({ categories: cats, entries }, null, 2)
+          : tui.palette.formatMarkdown(q || undefined),
+      };
+    }
+
+    if (cmd === 'benchmark') {
+      const cat = (sub || 'all') as BenchmarkCategory;
+      if (!['all', 'startup', 'routing', 'tools'].includes(cat)) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Usage: shellgpt benchmark [startup|routing|tools]',
+        };
+      }
+      const report = await runBenchmarks({ category: cat });
+      return {
+        exitCode: 0,
+        stdout: jsonOutput
+          ? JSON.stringify(report, null, 2)
+          : [
+              `# ShellGPT Benchmark (${report.category})`,
+              `Platform: ${report.platform}/${report.arch} | Node: ${report.nodeVersion}`,
+              ...report.metrics.map(
+                (m) => `- ${m.name} [${m.category}]: avg=${m.avgMs}ms (min=${m.minMs}ms, max=${m.maxMs}ms, iters=${m.iterations})`,
+              ),
+            ].join('\n'),
       };
     }
 
@@ -1062,24 +1627,34 @@ export async function runCli(
   }
 }
 
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  try {
+    const res = await runCli(argv);
+    if (res.stdout) {
+      const isPlainOrJson =
+        !process.stdout.isTTY ||
+        res.stdout.startsWith('{') ||
+        res.stdout.startsWith('[') ||
+        res.stdout.startsWith('ShellGPT v');
+      let formatted = res.stdout;
+      if (!isPlainOrJson) {
+        const { renderTerminalMarkdown, THEMES } = await import('./tui.ts');
+        const activeTheme = process.env.NO_COLOR ? THEMES.accessible : THEMES.dark;
+        formatted = renderTerminalMarkdown(res.stdout, activeTheme);
+      }
+      process.stdout.write(formatted + '\n');
+    }
+    if (res.stderr) {
+      process.stderr.write(res.stderr + '\n');
+    }
+    process.exitCode = res.exitCode;
+  } catch (err) {
+    process.stderr.write(`Fatal error: ${(err as Error).message}\n`);
+    process.exitCode = 1;
+  }
+}
+
 // Execute when invoked directly as CLI entrypoint
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runCli(process.argv.slice(2))
-    .then((res) => {
-      if (res.stdout) {
-        const activeTheme = process.env.NO_COLOR ? THEMES.accessible : THEMES.dark;
-        const formatted = res.stdout.startsWith('{') || res.stdout.startsWith('[')
-          ? res.stdout
-          : renderTerminalMarkdown(res.stdout, activeTheme);
-        process.stdout.write(formatted + '\n');
-      }
-      if (res.stderr) {
-        process.stderr.write(res.stderr + '\n');
-      }
-      process.exitCode = res.exitCode;
-    })
-    .catch((err) => {
-      process.stderr.write(`Fatal error: ${(err as Error).message}\n`);
-      process.exitCode = 1;
-    });
+  void main(process.argv.slice(2));
 }

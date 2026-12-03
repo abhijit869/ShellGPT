@@ -21,7 +21,7 @@ describe('V4 E2E Acceptance Scenarios (1-22 Parity & Honest Environment Gate)', 
       // Scenario: CLI help, upstream lock check, compat commands
       const help = await runCli(['--help'], { workspaceDir: tmpDir });
       assert.equal(help.exitCode, 0);
-      assert.match(help.stdout, /shellgpt route \[explain\]/);
+      assert.match(help.stdout, /shellgpt route \[explain(?:\|[^\]]+)?\]/);
       assert.match(help.stdout, /shellgpt import hermes/);
       assert.match(help.stdout, /shellgpt profile list/);
 

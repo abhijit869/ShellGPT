@@ -1,9 +1,17 @@
-import { buildScopedEnv, killProcessTree } from '@shellgpt/sandbox';
+import {
+  buildScopedEnv,
+  killProcessTree,
+  inspectExecutable,
+  captureWorkspaceSnapshot,
+  diffWorkspaceSnapshots,
+} from '@shellgpt/sandbox';
+import * as TOML from 'smol-toml';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
+import { executeCodexViaAppServer } from './app-server.ts';
 import type { PermissionEngine } from '@shellgpt/permissions';
 import type {
   AgentRuntime,
@@ -17,16 +25,17 @@ import type {
 } from '@shellgpt/agents';
 
 export interface CodexTaskParameters {
-    taskId?: string;
-    threadId?: string;
-    prompt: string;
-    systemInstructions?: string;
-    model?: string;
-    readOnly?: boolean;
-    allowDelegationToAntigravity?: boolean;
+  taskId?: string;
+  threadId?: string;
+  prompt: string;
+  systemInstructions?: string;
+  model?: string;
+  readOnly?: boolean;
+  allowDelegationToAntigravity?: boolean;
+  transport?: 'auto' | 'app-server' | 'exec';
   onStreamEvent?: (event: { type: string; text?: string; raw: unknown }) => void;
+  onAgentEvent?: (event: AgentEvent) => void;
   signal?: AbortSignal;
-
 }
 
 export interface CodexDelegationRequest {
@@ -77,65 +86,8 @@ export interface CodexStatus {
   availableModels: string[];
   supportsThreads: boolean;
   supportsStreaming: boolean;
+  supportsAppServer?: boolean;
   diagnostic: string;
-}
-
-function captureWorkspaceSnapshot(rootDir: string): Map<string, string> {
-  const snap = new Map<string, string>();
-  const skipDirs = new Set(['.git', 'node_modules', '__pycache__', '.shellgpt', 'dist']);
-
-  const walk = (dir: string, depth = 0): void => {
-    if (depth > 6) return;
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (skipDirs.has(e.name)) continue;
-      const full = path.join(dir, e.name);
-      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
-      if (e.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (e.isFile()) {
-        try {
-          const stat = fs.statSync(full);
-          if (stat.size <= 512 * 1024) {
-            const hash = crypto
-              .createHash('sha256')
-              .update(fs.readFileSync(full))
-              .digest('hex');
-            snap.set(rel, hash);
-          } else {
-            snap.set(rel, `${stat.size}:${stat.mtimeMs}`);
-          }
-        } catch {
-          // Ignore
-        }
-      }
-    }
-  };
-  walk(rootDir);
-  return snap;
-}
-
-function diffWorkspaceSnapshots(
-  before: Map<string, string>,
-  after: Map<string, string>,
-): string[] {
-  const changed: string[] = [];
-  for (const [rel, hash] of after.entries()) {
-    if (before.get(rel) !== hash) {
-      changed.push(rel);
-    }
-  }
-  for (const rel of before.keys()) {
-    if (!after.has(rel)) {
-      changed.push(rel);
-    }
-  }
-  return changed.sort();
 }
 
 const CODEX_SCHEMA = {
@@ -180,10 +132,17 @@ export class CodexAdapter implements AgentRuntime {
   private readonly explicitDefaultModel?: string;
   private readonly defaultModel: string;
   private readonly permissions?: PermissionEngine;
+  private readonly transportPreference: 'auto' | 'app-server' | 'exec';
+  private readonly appServerArgsOverride?: string[];
   private readonly activeProcesses = new Map<string, ReturnType<typeof spawn>>();
   private readonly threads = new Map<
     string,
-    { id: string; model: string; history: Array<{ role: string; content: string }> }
+    {
+      id: string;
+      externalThreadId?: string;
+      model: string;
+      history: Array<{ role: string; content: string }>;
+    }
   >();
 
   constructor(options: {
@@ -191,12 +150,16 @@ export class CodexAdapter implements AgentRuntime {
     binaryPath?: string;
     defaultModel?: string;
     permissions?: PermissionEngine;
+    transport?: 'auto' | 'app-server' | 'exec';
+    appServerArgsOverride?: string[];
   } = {}) {
     this.workspaceDir = path.resolve(options.workspaceDir || process.cwd());
     this.binaryHint = process.env.CODEX_BIN || options.binaryPath || 'codex';
     this.explicitDefaultModel = process.env.CODEX_MODEL || options.defaultModel;
     this.defaultModel = this.explicitDefaultModel || 'configured-default';
     this.permissions = options.permissions;
+    this.transportPreference = options.transport || 'auto';
+    this.appServerArgsOverride = options.appServerArgsOverride;
   }
 
   public async initialize(): Promise<void> {
@@ -211,7 +174,7 @@ export class CodexAdapter implements AgentRuntime {
   }> {
     const status = await this.getStatus();
     return {
-      available: status.installed && !status.symlinkPresent,
+      available: status.installed,
       version: status.version,
       binaryPath: status.binaryPath,
       detail: status.diagnostic,
@@ -237,7 +200,7 @@ export class CodexAdapter implements AgentRuntime {
       agentId: this.agentId,
       displayName: 'OpenAI Codex',
       version: status.version,
-      available: status.installed && !status.symlinkPresent,
+      available: status.installed,
       authenticated: status.authenticated,
       supportsStreaming: status.supportsStreaming,
       supportsToolCalling: true,
@@ -301,6 +264,10 @@ export class CodexAdapter implements AgentRuntime {
   }
 
   private getScopedCodexEnv(denyNetwork = false): NodeJS.ProcessEnv {
+    const scopedEnv: Record<string, string> = {};
+    if (process.env.OPENAI_API_KEY) {
+      scopedEnv.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+    }
     return buildScopedEnv({
       allowedEnvNames: [
         'HOME',
@@ -308,10 +275,10 @@ export class CodexAdapter implements AgentRuntime {
         'XDG_DATA_HOME',
         'XDG_CACHE_HOME',
         'CODEX_HOME',
-        'OPENAI_API_KEY',
         'OPENAI_BASE_URL',
         'CODEX_MODEL',
       ],
+      scopedEnv,
       denyNetwork,
     });
   }
@@ -322,59 +289,16 @@ export class CodexAdapter implements AgentRuntime {
     binaryPath?: string;
     symlinkTarget?: string;
   } {
-    const candidates = [
-      this.binaryHint,
+    const probed = inspectExecutable(this.binaryHint, [
       '/home/codespace/.local/bin/codex',
       '/usr/local/bin/codex',
-    ];
-
-    for (const c of candidates) {
-      if (path.isAbsolute(c)) {
-        try {
-          const lstat = fs.lstatSync(c);
-          if (lstat.isSymbolicLink()) {
-            const target = fs.readlinkSync(c);
-            const existsTarget = fs.existsSync(c);
-            return {
-              executable: existsTarget,
-              symlinkPresent: true,
-              binaryPath: c,
-              symlinkTarget: target,
-            };
-          }
-          if (lstat.isFile()) {
-            return { executable: true, symlinkPresent: false, binaryPath: c };
-          }
-        } catch {
-          continue;
-        }
-      } else {
-        try {
-          const found = execFileSync('which', [c], {
-            env: buildScopedEnv(),
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-          }).trim();
-          if (found) {
-            const lstat = fs.lstatSync(found);
-            if (lstat.isSymbolicLink()) {
-              return {
-                executable: fs.existsSync(found),
-                symlinkPresent: true,
-                binaryPath: found,
-                symlinkTarget: fs.readlinkSync(found),
-              };
-            }
-            if (lstat.isFile()) {
-              return { executable: true, symlinkPresent: false, binaryPath: found };
-            }
-          }
-        } catch {
-          continue;
-        }
-      }
-    }
-    return { executable: false, symlinkPresent: false };
+    ]);
+    return {
+      executable: probed.executable,
+      symlinkPresent: probed.symlinkPresent,
+      binaryPath: probed.binaryPath,
+      symlinkTarget: probed.symlinkTarget,
+    };
   }
 
   public async getStatus(): Promise<CodexStatus> {
@@ -417,6 +341,7 @@ export class CodexAdapter implements AgentRuntime {
       // Ignore
     }
 
+    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
     let authenticated = Boolean(process.env.OPENAI_API_KEY);
     try {
       const loginOut = execFileSync(info.binaryPath!, ['login', 'status'], {
@@ -429,23 +354,35 @@ export class CodexAdapter implements AgentRuntime {
         authenticated = true;
       }
     } catch {
-      const authJson = path.join(os.homedir(), '.codex', 'auth.json');
+      const authJson = path.join(codexHome, 'auth.json');
       if (fs.existsSync(authJson)) authenticated = true;
     }
 
     const discoveredModels: string[] = [];
     if (this.explicitDefaultModel) discoveredModels.push(this.explicitDefaultModel);
     try {
-      const codexCfg = path.join(os.homedir(), '.codex', 'config.toml');
-      if (fs.existsSync(codexCfg)) {
-        const rawCfg = fs.readFileSync(codexCfg, 'utf8');
-        const m = rawCfg.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
-        if (m?.[1] && !discoveredModels.includes(m[1])) {
-          discoveredModels.push(m[1]);
+      const codexCfg = path.join(codexHome, 'config.toml');
+      if (fs.existsSync(codexCfg) && !fs.lstatSync(codexCfg).isSymbolicLink()) {
+        const parsed = TOML.parse(fs.readFileSync(codexCfg, 'utf8')) as Record<string, unknown>;
+        if (typeof parsed.model === 'string' && !discoveredModels.includes(parsed.model)) {
+          discoveredModels.push(parsed.model);
         }
       }
     } catch {
-      // Ignore unreadable user config
+      // Ignore unreadable or malformed user config
+    }
+
+    let supportsAppServer = false;
+    try {
+      execFileSync(info.binaryPath!, ['app-server', '--help'], {
+        env: checkEnv,
+        encoding: 'utf8',
+        timeout: 2500,
+        stdio: 'ignore',
+      });
+      supportsAppServer = true;
+    } catch {
+      supportsAppServer = false;
     }
 
     return {
@@ -458,6 +395,7 @@ export class CodexAdapter implements AgentRuntime {
       availableModels: discoveredModels,
       supportsThreads: true,
       supportsStreaming: true,
+      supportsAppServer,
       diagnostic: authenticated
         ? `Codex CLI (${version}) installed and authenticated (default model: ${this.defaultModel}).`
         : `Codex CLI (${version}) installed at ${info.binaryPath}, awaiting authentication (run \`codex login\`).`,
@@ -555,11 +493,6 @@ export class CodexAdapter implements AgentRuntime {
 
     const sandboxMode = params.readOnly ? 'read-only' : childPerms.codexSandbox;
 
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shellgpt-codex-'));
-    const schemaPath = path.join(tempDir, 'schema.json');
-    const outputPath = path.join(tempDir, 'result.json');
-    fs.writeFileSync(schemaPath, JSON.stringify(CODEX_SCHEMA), 'utf8');
-
     const thread = params.threadId ? this.threads.get(params.threadId) : undefined;
     const historyBlock =
       thread && thread.history.length > 0
@@ -576,6 +509,116 @@ export class CodexAdapter implements AgentRuntime {
     ]
       .filter(Boolean)
       .join('\n\n');
+
+    const denyNetwork =
+      sandboxMode === 'read-only' || this.permissions?.getMode() === 'sandbox';
+    const env = this.getScopedCodexEnv(denyNetwork);
+
+    const effectiveTransport = params.transport || this.transportPreference;
+    let shouldUseAppServer = effectiveTransport === 'app-server' || Boolean(this.appServerArgsOverride);
+    if (effectiveTransport === 'auto' && !shouldUseAppServer) {
+      try {
+        const helpOut = execFileSync(info.binaryPath, ['app-server', '--help'], {
+          env,
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        shouldUseAppServer =
+          /\bapp-server\b|usage:|json-rpc|stdio/i.test(helpOut) &&
+          !/turn\.completed/i.test(helpOut);
+      } catch {
+        shouldUseAppServer = false;
+      }
+    }
+
+    if (shouldUseAppServer) {
+      const appRes = await executeCodexViaAppServer({
+        taskId,
+        sessionId: params.threadId || taskId,
+        externalThreadId: thread?.externalThreadId,
+        binaryPath: info.binaryPath,
+        args: this.appServerArgsOverride,
+        workspaceDir: this.workspaceDir,
+        env,
+        prompt: fullPrompt,
+        systemInstructions: params.systemInstructions,
+        model,
+        sandboxMode,
+        readOnly: params.readOnly,
+        permissions: this.permissions,
+        signal: params.signal,
+        onActiveProcess: (child) => {
+          if (child) this.activeProcesses.set(taskId, child);
+          else this.activeProcesses.delete(taskId);
+        },
+        onStreamEvent: params.onStreamEvent,
+        onAgentEvent: params.onAgentEvent,
+      });
+
+      if (appRes.threadId) {
+        if (thread) {
+          thread.externalThreadId = appRes.threadId;
+          thread.history.push({ role: 'user', content: params.prompt });
+          thread.history.push({ role: 'assistant', content: appRes.responseText });
+        } else if (params.threadId) {
+          this.threads.set(params.threadId, {
+            id: params.threadId,
+            externalThreadId: appRes.threadId,
+            model,
+            history: [
+              { role: 'user', content: params.prompt },
+              { role: 'assistant', content: appRes.responseText },
+            ],
+          });
+        }
+      }
+
+      const delegationRequests: CodexDelegationRequest[] = [];
+      try {
+        const maybeJson = JSON.parse(appRes.responseText) as Record<string, unknown>;
+        if (Array.isArray(maybeJson.delegate_to_antigravity)) {
+          for (const d of maybeJson.delegate_to_antigravity as Array<Record<string, unknown>>) {
+            delegationRequests.push({
+              targetAgent: 'antigravity',
+              objective: String(d.objective || ''),
+              scope: String(d.scope || ''),
+              allowedFiles: Array.isArray(d.allowed_files) ? d.allowed_files.map(String) : [],
+              verificationCommands: Array.isArray(d.verification_commands)
+                ? d.verification_commands.map(String)
+                : [],
+            });
+          }
+        }
+      } catch {
+        // Plain text response from app-server is standard
+      }
+
+      return {
+        taskId,
+        threadId: appRes.threadId || params.threadId,
+        sessionRef: appRes.threadId || params.threadId || taskId,
+        status: appRes.status,
+        model,
+        summary: appRes.responseText.slice(0, 300) || appRes.diagnostic || 'Codex app-server completed.',
+        responseText: appRes.responseText,
+        delegationRequests,
+        toolEvents: appRes.toolEvents,
+        filesModified: appRes.filesModified,
+        commandsExecuted: appRes.commandsExecuted,
+        testOutcomes: [],
+        errors: appRes.diagnostic ? [appRes.diagnostic] : [],
+        remainingIssues: appRes.status === 'completed' ? [] : [appRes.diagnostic || appRes.status],
+        artifacts: appRes.artifacts,
+        usage: appRes.usage,
+        diagnostic: appRes.diagnostic,
+      };
+    }
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shellgpt-codex-'));
+    const schemaPath = path.join(tempDir, 'schema.json');
+    const outputPath = path.join(tempDir, 'result.json');
+    fs.writeFileSync(schemaPath, JSON.stringify(CODEX_SCHEMA), 'utf8');
 
     const args = [
       'exec',
@@ -594,10 +637,6 @@ export class CodexAdapter implements AgentRuntime {
       outputPath,
       '-',
     ];
-
-    const denyNetwork =
-      sandboxMode === 'read-only' || this.permissions?.getMode() === 'sandbox';
-    const env = this.getScopedCodexEnv(denyNetwork);
 
     // Snapshot actual workspace files BEFORE Codex runs so we verify real disk changes (Phase 5)
     const beforeSnap = captureWorkspaceSnapshot(this.workspaceDir);
@@ -625,39 +664,78 @@ export class CodexAdapter implements AgentRuntime {
 
       let stdout = '';
       let stderr = '';
+      let stdoutLineBuf = '';
+      let observedThreadId = params.threadId;
+      const observedCommands: string[] = [];
+      const observedToolEvents: Array<{ name: string; args: Record<string, unknown> }> = [];
+
+      const handleCodexJsonLine = (line: string): void => {
+        try {
+          const ev = JSON.parse(line) as Record<string, unknown>;
+          const evType = String(ev.type || 'unknown');
+          if (evType === 'thread.started' && typeof ev.thread_id === 'string') {
+            observedThreadId = ev.thread_id;
+          }
+          const itemObj =
+            typeof ev.item === 'object' && ev.item !== null
+              ? (ev.item as Record<string, unknown>)
+              : undefined;
+          const msgObj =
+            typeof ev.msg === 'object' && ev.msg !== null
+              ? (ev.msg as Record<string, unknown>)
+              : undefined;
+
+          if (itemObj && (evType === 'item.completed' || evType === 'item.started')) {
+            const itemType = String(itemObj.type || '');
+            if (itemType === 'command_execution' && typeof itemObj.command === 'string') {
+              if (evType === 'item.completed' && !observedCommands.includes(itemObj.command)) {
+                observedCommands.push(itemObj.command);
+              }
+              observedToolEvents.push({
+                name: 'command_execution',
+                args: { command: itemObj.command, exit_code: itemObj.exit_code },
+              });
+            } else if (itemType === 'file_change') {
+              observedToolEvents.push({
+                name: 'file_change',
+                args: { changes: itemObj.changes ?? [] },
+              });
+            } else if (itemType === 'mcp_tool_call') {
+              observedToolEvents.push({
+                name: String(itemObj.tool || 'mcp_tool_call'),
+                args: (itemObj.arguments as Record<string, unknown>) || {},
+              });
+            }
+          }
+
+          const deltaText =
+            typeof ev.delta === 'string'
+              ? ev.delta
+              : typeof ev.text === 'string'
+                ? ev.text
+                : typeof itemObj?.text === 'string'
+                  ? itemObj.text
+                  : typeof msgObj?.delta === 'string'
+                    ? msgObj.delta
+                    : undefined;
+          params.onStreamEvent?.({
+            type: evType,
+            text: deltaText,
+            raw: ev,
+          });
+        } catch {
+          // Safely ignore non-JSON or unrecognized diagnostic lines
+        }
+      };
 
       child.stdout.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8');
         stdout += text;
-        for (const line of text.split(/\r?\n/).filter(Boolean)) {
-          try {
-            const ev = JSON.parse(line) as Record<string, unknown>;
-            const itemObj =
-              typeof ev.item === 'object' && ev.item !== null
-                ? (ev.item as Record<string, unknown>)
-                : undefined;
-            const msgObj =
-              typeof ev.msg === 'object' && ev.msg !== null
-                ? (ev.msg as Record<string, unknown>)
-                : undefined;
-            const deltaText =
-              typeof ev.delta === 'string'
-                ? ev.delta
-                : typeof ev.text === 'string'
-                  ? ev.text
-                  : typeof itemObj?.text === 'string'
-                    ? itemObj.text
-                    : typeof msgObj?.delta === 'string'
-                      ? msgObj.delta
-                      : undefined;
-            params.onStreamEvent?.({
-              type: String(ev.type || 'event'),
-              text: deltaText,
-              raw: ev,
-            });
-          } catch {
-            // Ignore partial line
-          }
+        stdoutLineBuf += text;
+        const lines = stdoutLineBuf.split(/\r?\n/);
+        stdoutLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim()) handleCodexJsonLine(line);
         }
       });
 
@@ -672,6 +750,7 @@ export class CodexAdapter implements AgentRuntime {
       child.stdin.end();
 
       child.on('close', (code) => {
+        if (stdoutLineBuf.trim()) handleCodexJsonLine(stdoutLineBuf);
         if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         // Verify actual filesystem changes rather than trusting generated text response (Phase 5)
@@ -682,16 +761,16 @@ export class CodexAdapter implements AgentRuntime {
           fs.rmSync(tempDir, { recursive: true, force: true });
           resolve({
             taskId,
-            threadId: params.threadId,
-            sessionRef: params.threadId || taskId,
+            threadId: observedThreadId,
+            sessionRef: observedThreadId || taskId,
             status: 'cancelled',
             model,
             summary: 'Codex task was cancelled.',
             responseText: '',
             delegationRequests: [],
-            toolEvents: [],
+            toolEvents: observedToolEvents,
             filesModified: verifiedModifiedFiles,
-            commandsExecuted: [],
+            commandsExecuted: observedCommands,
             testOutcomes: [],
             errors: ['Task cancelled'],
             remainingIssues: ['Task cancelled before completion'],
@@ -713,16 +792,16 @@ export class CodexAdapter implements AgentRuntime {
             `Codex CLI exited with code ${code ?? 1}. Check codex login and model quota.`;
           resolve({
             taskId,
-            threadId: params.threadId,
-            sessionRef: params.threadId || taskId,
+            threadId: observedThreadId,
+            sessionRef: observedThreadId || taskId,
             status: 'failed',
             model,
             summary: errDiag,
             responseText: '',
             delegationRequests: [],
-            toolEvents: [],
+            toolEvents: observedToolEvents,
             filesModified: verifiedModifiedFiles,
-            commandsExecuted: [],
+            commandsExecuted: observedCommands,
             testOutcomes: [],
             errors: [errDiag],
             remainingIssues: [errDiag],
@@ -784,7 +863,7 @@ export class CodexAdapter implements AgentRuntime {
         const rawTools = Array.isArray(structured.tool_calls)
           ? (structured.tool_calls as Array<{ name?: string; arguments?: string }>)
           : [];
-        const toolEvents = rawTools.map((tc) => {
+        const structuredToolEvents = rawTools.map((tc) => {
           let parsedArgs: Record<string, unknown> = {};
           try {
             parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {};
@@ -793,10 +872,17 @@ export class CodexAdapter implements AgentRuntime {
           }
           return { name: String(tc.name || 'unknown'), args: parsedArgs };
         });
+        const toolEvents = [...observedToolEvents, ...structuredToolEvents];
 
-        const commandsExecuted = toolEvents
-          .filter((t) => t.name === 'run_command' || t.name === 'shell')
-          .map((t) => String(t.args.CommandLine || t.args.command || ''));
+        const commandsExecuted = Array.from(
+          new Set([
+            ...observedCommands,
+            ...structuredToolEvents
+              .filter((t) => t.name === 'run_command' || t.name === 'shell')
+              .map((t) => String(t.args.CommandLine || t.args.command || ''))
+              .filter(Boolean),
+          ]),
+        );
 
         const artifacts: TaskArtifact[] = verifiedModifiedFiles.map((f) => ({
           id: `art_${crypto.randomUUID().slice(0, 8)}`,
@@ -809,8 +895,8 @@ export class CodexAdapter implements AgentRuntime {
 
         resolve({
           taskId,
-          threadId: params.threadId,
-          sessionRef: params.threadId || taskId,
+          threadId: observedThreadId,
+          sessionRef: observedThreadId || taskId,
           status: 'completed',
           model,
           summary: responseText.slice(0, 300),
@@ -888,6 +974,7 @@ export class CodexAdapter implements AgentRuntime {
       timestamp: now(),
     });
 
+    const emittedRealtimeToolEvents = new Set<string>();
     const rawRes = await this.executeLegacyTask({
       taskId: task.taskId,
       threadId: task.sessionId,
@@ -898,6 +985,7 @@ export class CodexAdapter implements AgentRuntime {
       allowDelegationToAntigravity: task.allowSubagentDelegation ?? true,
       signal: task.signal,
       onStreamEvent: (ev) => {
+        if (!ev.text) return;
         onEvent({
           type: 'agent.message.delta',
           taskId: task.taskId,
@@ -908,9 +996,16 @@ export class CodexAdapter implements AgentRuntime {
           metadata: { backendEvent: ev.type, raw: ev.raw },
         });
       },
+      onAgentEvent: (ev) => {
+        if (ev.type === 'agent.tool.started' || ev.type === 'agent.tool.completed') {
+          emittedRealtimeToolEvents.add(ev.toolName || '');
+        }
+        onEvent(ev);
+      },
     });
 
     for (const tc of rawRes.toolEvents) {
+      if (emittedRealtimeToolEvents.has(tc.name)) continue;
       onEvent({
         type: 'agent.tool.requested',
         taskId: task.taskId,
