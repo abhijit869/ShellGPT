@@ -27,6 +27,14 @@ export interface LiveVerifyPreflightDisclosure {
   approvalRequired: boolean;
 }
 
+export interface LiveVerifyCapabilityBreakdown {
+  fixtureVerified: boolean;
+  runtimeReady: boolean;
+  liveInferenceVerified: boolean;
+  liveToolVerified: boolean;
+  liveDelegationVerified: boolean;
+}
+
 export interface LiveVerifyCheckItem {
   target: string;
   kind: 'runtime' | 'provider';
@@ -35,6 +43,7 @@ export interface LiveVerifyCheckItem {
   durationMs: number;
   estimatedCostUsd?: number;
   capabilitiesVerified: string[];
+  capabilityBreakdown?: LiveVerifyCapabilityBreakdown;
   remainingLimitations: string[];
   diagnostic: string;
 }
@@ -193,6 +202,13 @@ export async function runLiveAcceptance(
         stateAfter: rec.state,
         durationMs: Date.now() - start,
         capabilitiesVerified: [],
+        capabilityBreakdown: {
+          fixtureVerified: false,
+          runtimeReady: false,
+          liveInferenceVerified: false,
+          liveToolVerified: false,
+          liveDelegationVerified: false,
+        },
         remainingLimitations: [rec.diagnostic],
         diagnostic: `Blocked (${rec.state}): ${rec.diagnostic}`,
       });
@@ -330,6 +346,13 @@ export async function runLiveAcceptance(
         stateAfter: passed ? 'LIVE_VERIFIED' : 'DEGRADED',
         durationMs: Date.now() - start,
         capabilitiesVerified: passed ? ['session_creation', 'live_inference', ...(streamed ? ['streaming'] : [])] : [],
+        capabilityBreakdown: {
+          fixtureVerified: Boolean(rec.verificationEvidence?.fixtureOnly),
+          runtimeReady: rec.state === 'READY_UNVERIFIED' || rec.state === 'LIVE_VERIFIED',
+          liveInferenceVerified: passed && rec.state !== 'FIXTURE_VERIFIED',
+          liveToolVerified: false,
+          liveDelegationVerified: false,
+        },
         remainingLimitations: passed ? [] : [detail],
         diagnostic: detail,
       });

@@ -24,6 +24,22 @@ import {
 } from '../../../packages/claude-compat/src/index.ts';
 import { BUILTIN_TOOLSETS, type ToolsetProfileName } from '@shellgpt/hermes-bridge';
 import { CommandPaletteRegistry, type PaletteCategory } from './palette.ts';
+import {
+  THEME_CATALOG,
+  DEFAULT_THEME_ID,
+  DEFAULT_LAYOUT_MODE,
+  CustomThemeFileSchema,
+  LayoutModeSchema,
+  compileThemePalette,
+  detectColorCapability,
+  listAvailableThemes,
+  renderThemePreview,
+  resolveThemeDefinition,
+  type ColorCapability,
+  type CompiledAnsiTheme,
+  type LayoutMode,
+  type ThemeDefinition,
+} from '@shellgpt/ui-theme';
 
 export const SHELLGPT_ASCII_BANNER = [
   '  ____  _          _ _  ____ ____ _____ ',
@@ -33,74 +49,29 @@ export const SHELLGPT_ASCII_BANNER = [
   ' |____/|_| |_|\\___|_|_|\\____|_|    |_|  ',
 ].join('\n');
 
-export interface ThemePalette {
-  name: 'dark' | 'light' | 'custom' | 'accessible';
-  border: string;
-  headerBg: string;
-  accent: string;
-  muted: string;
-  success: string;
-  warning: string;
-  error: string;
-  code: string;
-  path: string;
-  reset: string;
+export type ThemePalette = CompiledAnsiTheme;
+
+export function buildThemesMap(
+  capability: ColorCapability = detectColorCapability(),
+): Record<string, CompiledAnsiTheme> {
+  const map: Record<string, CompiledAnsiTheme> = {};
+  for (const [id, def] of Object.entries(THEME_CATALOG)) {
+    map[id] = compileThemePalette(def, capability, id);
+  }
+  const colorFallback: ColorCapability =
+    capability === 'no-color' ? 'ansi256' : capability;
+  map.dark = compileThemePalette(THEME_CATALOG['ultimate-fusion'], colorFallback, 'dark');
+  map.light = compileThemePalette(THEME_CATALOG['minimal-professional'], colorFallback, 'light');
+  map.custom = compileThemePalette(
+    THEME_CATALOG['universal-provider-model-studio'],
+    colorFallback,
+    'custom',
+  );
+  map.accessible = compileThemePalette(THEME_CATALOG['ultimate-fusion'], 'no-color', 'accessible');
+  return map;
 }
 
-export const THEMES: Record<'dark' | 'light' | 'custom' | 'accessible', ThemePalette> = {
-  dark: {
-    name: 'dark',
-    border: '\x1b[38;5;240m',
-    headerBg: '\x1b[1;36m',
-    accent: '\x1b[38;5;75m',
-    muted: '\x1b[38;5;245m',
-    success: '\x1b[38;5;82m',
-    warning: '\x1b[38;5;214m',
-    error: '\x1b[38;5;196m',
-    code: '\x1b[38;5;222m',
-    path: '\x1b[4;38;5;117m',
-    reset: '\x1b[0m',
-  },
-  light: {
-    name: 'light',
-    border: '\x1b[38;5;250m',
-    headerBg: '\x1b[1;34m',
-    accent: '\x1b[38;5;25m',
-    muted: '\x1b[38;5;242m',
-    success: '\x1b[38;5;28m',
-    warning: '\x1b[38;5;166m',
-    error: '\x1b[38;5;160m',
-    code: '\x1b[38;5;130m',
-    path: '\x1b[4;38;5;24m',
-    reset: '\x1b[0m',
-  },
-  custom: {
-    name: 'custom',
-    border: '\x1b[38;5;99m',
-    headerBg: '\x1b[1;35m',
-    accent: '\x1b[38;5;141m',
-    muted: '\x1b[38;5;246m',
-    success: '\x1b[38;5;48m',
-    warning: '\x1b[38;5;220m',
-    error: '\x1b[38;5;203m',
-    code: '\x1b[38;5;183m',
-    path: '\x1b[4;38;5;147m',
-    reset: '\x1b[0m',
-  },
-  accessible: {
-    name: 'accessible',
-    border: '',
-    headerBg: '',
-    accent: '',
-    muted: '',
-    success: '',
-    warning: '',
-    error: '',
-    code: '',
-    path: '',
-    reset: '',
-  },
-};
+export const THEMES: Record<string, CompiledAnsiTheme> = buildThemesMap();
 
 export const SLASH_COMMANDS = [
   '/brain auto',
@@ -253,6 +224,16 @@ export const SLASH_COMMANDS = [
   '/budget',
   '/dashboard',
   '/theme',
+  '/theme list',
+  '/theme preview',
+  '/theme use',
+  '/theme import',
+  '/theme export',
+  '/layout minimal',
+  '/layout balanced',
+  '/layout dashboard',
+  '/logo on',
+  '/logo off',
   '/help',
   '/exit',
   '/quit',
@@ -282,13 +263,13 @@ export function renderTerminalMarkdown(text: string, theme: ThemePalette): strin
       }
       if (codeLang === 'diff') {
         if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
-          rendered.push(`  ${effectiveTheme.headerBg}${line}${effectiveTheme.reset}`);
+          rendered.push(`  ${effectiveTheme.tokens.diff.header}${line}${effectiveTheme.reset}`);
         } else if (line.startsWith('@@')) {
-          rendered.push(`  ${effectiveTheme.accent}${line}${effectiveTheme.reset}`);
+          rendered.push(`  ${effectiveTheme.tokens.diff.hunk}${line}${effectiveTheme.reset}`);
         } else if (line.startsWith('+')) {
-          rendered.push(`  ${effectiveTheme.success}${line}${effectiveTheme.reset}`);
+          rendered.push(`  ${effectiveTheme.tokens.diff.added}${line}${effectiveTheme.reset}`);
         } else if (line.startsWith('-')) {
-          rendered.push(`  ${effectiveTheme.error}${line}${effectiveTheme.reset}`);
+          rendered.push(`  ${effectiveTheme.tokens.diff.removed}${line}${effectiveTheme.reset}`);
         } else {
           rendered.push(`  ${effectiveTheme.muted}${line}${effectiveTheme.reset}`);
         }
@@ -296,13 +277,13 @@ export function renderTerminalMarkdown(text: string, theme: ThemePalette): strin
       }
       const trimmedCode = line.trimStart();
       if (trimmedCode.startsWith('//') || trimmedCode.startsWith('#')) {
-        rendered.push(`  ${effectiveTheme.muted}${line}${effectiveTheme.reset}`);
+        rendered.push(`  ${effectiveTheme.tokens.syntax.comment}${line}${effectiveTheme.reset}`);
       } else {
         const highlighted = line
-          .replace(/('[^']*'|"[^"]*"|`[^`]*`)/g, `${effectiveTheme.success}$1${effectiveTheme.code}`)
+          .replace(/('[^']*'|"[^"]*"|`[^`]*`)/g, `${effectiveTheme.tokens.syntax.string}$1${effectiveTheme.code}`)
           .replace(
             /\b(import|export|from|const|let|var|function|async|await|return|if|else|for|while|class|interface|type|def|true|false|null|undefined)\b/g,
-            `${effectiveTheme.accent}$1${effectiveTheme.code}`,
+            `${effectiveTheme.tokens.syntax.keyword}$1${effectiveTheme.code}`,
           );
         rendered.push(`  ${effectiveTheme.code}${highlighted}${effectiveTheme.reset}`);
       }
@@ -327,6 +308,8 @@ export class ShellGPTTerminalUI {
   private readonly orchestrator: ShellGPTOrchestrator;
   public readonly palette: CommandPaletteRegistry = new CommandPaletteRegistry();
   private theme: ThemePalette;
+  private layoutMode: LayoutMode = DEFAULT_LAYOUT_MODE;
+  private logoEnabled = true;
   private displayMode: 'compact' | 'expanded' = 'expanded';
   private collapsedToolOutputs = true;
   private activeTurnAbort?: AbortController;
@@ -344,54 +327,98 @@ export class ShellGPTTerminalUI {
     mcpServers: 'disconnected',
   };
 
-  private resolveTheme(themeName: string): ThemePalette {
-    if (process.env.NO_COLOR) return THEMES.accessible;
-    if (themeName === 'dark' || themeName === 'light' || themeName === 'custom' || themeName === 'accessible') {
-      return THEMES[themeName];
-    }
-    const customThemePath = path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'themes', `${themeName}.json`);
+  private loadCustomThemesMap(): Record<string, ThemeDefinition> {
+    const out: Record<string, ThemeDefinition> = {};
+    const themesDir = path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'themes');
     try {
-      if (fs.existsSync(customThemePath) && !fs.lstatSync(customThemePath).isSymbolicLink()) {
-        const parsed = JSON.parse(fs.readFileSync(customThemePath, 'utf8')) as Partial<ThemePalette>;
-        return {
-          ...THEMES.custom,
-          ...parsed,
-          name: 'custom',
-        };
+      if (!fs.existsSync(themesDir) || fs.lstatSync(themesDir).isSymbolicLink()) return out;
+      for (const entry of fs.readdirSync(themesDir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith('.json')) continue;
+        const p = path.join(themesDir, entry.name);
+        if (fs.lstatSync(p).isSymbolicLink()) continue;
+        const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        try {
+          const parsed = CustomThemeFileSchema.safeParse(JSON.parse(fs.readFileSync(fd, 'utf8')));
+          if (parsed.success) {
+            out[parsed.data.id] = parsed.data;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
       }
     } catch {
-      // Fallback safely to dark theme on malformed custom theme JSON
+      // Ignore unreadable custom theme directory
     }
-    return THEMES.dark;
+    return out;
+  }
+
+  private resolveTheme(themeName: string): ThemePalette {
+    const cap = detectColorCapability();
+    if (cap === 'no-color' || themeName === 'accessible') {
+      return compileThemePalette(THEME_CATALOG[DEFAULT_THEME_ID], 'no-color', 'accessible');
+    }
+    const customMap = this.loadCustomThemesMap();
+    const def = resolveThemeDefinition(themeName, customMap);
+    return compileThemePalette(def, cap, def.id);
   }
 
   private getKeybindingHint(): string {
     const mode = this.orchestrator.configManager.get().compatibility.mode;
     const kbList = loadKeybindings(this.orchestrator.configManager.getGlobalConfigDir().replace(/\/\.shellgpt$/, ''), mode);
     if (kbList.length > 0) {
-      return `Shortcuts (${kbList.length} custom bindings loaded): /help | /brain | /profile | /diff | /mode | Ctrl+C cancel | /exit`;
+      return `Shortcuts (${kbList.length} custom bindings loaded): /help | /brain | /theme | /layout | /diff | Ctrl+C cancel | /exit`;
     }
     const kbPath = path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'keybindings.json');
     try {
       if (fs.existsSync(kbPath) && !fs.lstatSync(kbPath).isSymbolicLink()) {
         const kb = JSON.parse(fs.readFileSync(kbPath, 'utf8')) as Record<string, unknown>;
         const cancelKey = typeof kb.cancel === 'string' ? kb.cancel : 'Ctrl+C';
-        return `Shortcuts: /help | /brain | /profile | /diff | /mode | ${cancelKey} cancel | /exit`;
+        return `Shortcuts: /help | /agent <name> | /theme | /layout | /diff | ${cancelKey} cancel | /exit`;
       }
     } catch {
       // Ignore invalid custom keybindings.json
     }
-    return 'Shortcuts: /help | /agent <name> | /profile | /diff | /mcp doctor | /mode <mode> | Ctrl+C cancel | /exit';
+    return 'Shortcuts: /help | /palette | /theme | /layout | /diff | /mode | Ctrl+C cancel | /exit';
   }
 
   constructor(orchestrator: ShellGPTOrchestrator) {
     this.orchestrator = orchestrator;
-    const cfgTheme = orchestrator.configManager.get().general.theme;
-    this.theme = this.resolveTheme(cfgTheme);
+    const general = orchestrator.configManager.get().general;
+    this.theme = this.resolveTheme(general.theme || DEFAULT_THEME_ID);
+    this.layoutMode = general.layout || DEFAULT_LAYOUT_MODE;
+    this.logoEnabled = general.asciiLogo ?? true;
+    this.displayMode = general.displayMode || 'expanded';
+    this.collapsedToolOutputs = this.displayMode === 'compact';
   }
 
   private getActiveTheme(): ThemePalette {
-    return process.env.NO_COLOR ? THEMES.accessible : this.theme;
+    return detectColorCapability() === 'no-color' ? THEMES.accessible : this.theme;
+  }
+
+  public getTheme(): ThemePalette {
+    return this.getActiveTheme();
+  }
+
+  public getLayoutMode(): LayoutMode {
+    return this.layoutMode;
+  }
+
+  public setLayoutMode(layout: LayoutMode): void {
+    this.layoutMode = layout;
+    this.orchestrator.configManager.update((cfg) => {
+      cfg.general.layout = layout;
+    });
+  }
+
+  public isLogoEnabled(): boolean {
+    return this.logoEnabled;
+  }
+
+  public setLogoEnabled(enabled: boolean): void {
+    this.logoEnabled = enabled;
+    this.orchestrator.configManager.update((cfg) => {
+      cfg.general.asciiLogo = enabled;
+    });
   }
 
   public getDisplayMode(): 'compact' | 'expanded' {
@@ -400,6 +427,10 @@ export class ShellGPTTerminalUI {
 
   public setDisplayMode(mode: 'compact' | 'expanded'): void {
     this.displayMode = mode;
+    this.collapsedToolOutputs = mode === 'compact';
+    this.orchestrator.configManager.update((cfg) => {
+      cfg.general.displayMode = mode;
+    });
   }
 
   public getCompletions(line: string): [string[], string] {
@@ -492,35 +523,65 @@ export class ShellGPTTerminalUI {
     if (this.displayMode === 'compact' || cols < 64) {
       return [
         hr,
-        `${t.headerBg} SHELLGPT (${this.displayMode}) ${t.reset} Brain=${t.accent}${activeRoute.primaryBrain}${t.reset} Model=${t.accent}${activeRoute.activeModel}${t.reset}`,
-        `Mode=${t.accent}${cfg.general.executionMode}${t.reset} | Perms=${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} | Ctx=${contextTokens}/${cfg.memory.maxContextTokens} | Cost=${costDisplay}`,
+        `${t.headerBg} SHELLGPT (${this.displayMode}) [${this.layoutMode}] ${t.reset} Brain=${t.accent}${activeRoute.primaryBrain}${t.reset} Model=${t.accent}${activeRoute.activeModel}${t.reset}`,
+        `Theme=${t.accent}${t.name}${t.reset} | Mode=${t.accent}${cfg.general.executionMode}${t.reset} | Perms=${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} | Ctx=${contextTokens}/${cfg.memory.maxContextTokens} | Cost=${costDisplay}`,
         hr,
       ].join('\n');
     }
 
+    if (this.layoutMode === 'minimal') {
+      return [
+        hr,
+        `${t.headerBg} SHELLGPT [${t.displayName}] ${t.reset} Brain=${t.accent}${activeRoute.primaryBrain}${t.reset} (${activeRoute.activeModel}) | Tasks=${dash.activeTasks} running`,
+        `Mode=${t.accent}${cfg.general.executionMode}${t.reset} | Perms=${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} | Ctx=${contextTokens}/${cfg.memory.maxContextTokens} tok | Cost=${costDisplay}`,
+        hr,
+      ].join('\n');
+    }
+
+    const logoBlock = this.logoEnabled ? [`${t.accent}${SHELLGPT_ASCII_BANNER}${t.reset}`] : [];
     const header = [
       hr,
-      `${t.accent}${SHELLGPT_ASCII_BANNER}${t.reset}`,
-      `${t.headerBg} SHELLGPT — Autonomous AI Coding Environment (v1.0.0) ${t.reset}`,
-      ` Workspace: ${t.path}${path.basename(this.orchestrator.workspaceDir) || this.orchestrator.workspaceDir}${t.reset} ${t.muted}|${t.reset} Brain: ${t.accent}${activeRoute.primaryBrain}${t.reset} (${activeRoute.mode}) ${t.muted}|${t.reset} Subagent: ${t.accent}${activeRoute.supportingAgents.join(', ') || 'none'}${t.reset}`,
-      ` Provider : ${t.accent}${cfg.routing.enableAutomaticFallback ? 'Auto fallback' : 'Pinned'}${t.reset} (Model: ${t.accent}${activeRoute.activeModel}${t.reset}) ${t.muted}|${t.reset} MCP: ${connectedMcp} connected${anyMcpFailed ? ' (errors)' : ''}`,
+      ...logoBlock,
+      `${t.headerBg} SHELLGPT — ${t.displayName} [${this.layoutMode}] (v1.0.0) ${t.reset}`,
+      ` Workspace: ${t.path}${path.basename(this.orchestrator.workspaceDir) || this.orchestrator.workspaceDir}${t.reset} ${t.muted}|${t.reset} Brain: ${t.accent}${activeRoute.primaryBrain}${t.reset} (${activeRoute.mode}) ${t.muted}|${t.reset} Workers: ${t.accent}${activeRoute.supportingAgents.join(', ') || 'none'}${t.reset}`,
+      ` Provider : ${t.accent}${cfg.routing.enableAutomaticFallback ? 'Auto fallback' : 'Pinned'}${t.reset} (Model: ${t.accent}${activeRoute.activeModel}${t.reset}) ${t.muted}|${t.reset} MCP: ${connectedMcp} connected${anyMcpFailed ? ' (errors)' : ''} ${t.muted}|${t.reset} Tasks: ${dash.activeTasks} active`,
       hr,
     ].join('\n');
 
+    if (this.layoutMode === 'balanced') {
+      const balancedAgents = [
+        ` Agents   : ${t.tokens.agents.antigravity}Antigravity : ${this.formatState(this.agentStates.antigravity)}${t.reset} | ${t.tokens.agents.codex}OpenAI Codex: ${this.formatState(this.agentStates.codex)}${t.reset} | ${t.tokens.agents.hermes}Hermes Agent: ${this.formatState(this.agentStates.hermes)}${t.reset}`,
+        ` Telemetry: ${t.tokens.agents.custom}Custom API : ${this.formatState(this.agentStates.customApi)}${t.reset} | MCP Servers : ${this.formatState(this.agentStates.mcpServers)} (${mcpStatuses.filter((s) => s.enabled).length} configured)`,
+      ].join('\n');
+      const footer = [
+        balancedAgents,
+        ` Mode: ${t.accent}${cfg.general.executionMode}${t.reset} ${t.muted}|${t.reset} Permissions: ${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} ${t.muted}|${t.reset} Context: ${contextTokens}/${cfg.memory.maxContextTokens} tok ${t.muted}|${t.reset} Cost: ${costDisplay}`,
+        ` ${t.muted}${this.getKeybindingHint()} | theme=${t.name} (${t.capability}) | layout=${this.layoutMode}${t.reset}`,
+        hr,
+      ].join('\n');
+      return `${header}\n${footer}`;
+    }
+
+    const teamStatus = this.orchestrator.getTeamStatus();
+    const teamSummary = teamStatus.active
+      ? `active=true, mode=${teamStatus.teamMode || 'auto'}, planned=${teamStatus.plannedTasks.length}, paused=${teamStatus.dispatchPaused}`
+      : 'idle';
+    const gitState = this.orchestrator.toolkit.gitStatus();
     const agentPanel = [
-      `${t.headerBg} [AGENT & RUNTIME PANEL] ${t.reset}`,
-      `  • Antigravity : ${this.formatState(this.agentStates.antigravity)}`,
-      `  • OpenAI Codex: ${this.formatState(this.agentStates.codex)}`,
-      `  • Hermes Agent: ${this.formatState(this.agentStates.hermes)}`,
-      `  • Custom API  : ${this.formatState(this.agentStates.customApi)}`,
+      `${t.headerBg} [AGENT, DAG & VERIFICATION PANEL] ${t.reset}`,
+      `  • ${t.tokens.agents.antigravity}Antigravity${t.reset} : ${this.formatState(this.agentStates.antigravity)}`,
+      `  • ${t.tokens.agents.codex}OpenAI Codex${t.reset}: ${this.formatState(this.agentStates.codex)}`,
+      `  • ${t.tokens.agents.hermes}Hermes Agent${t.reset}: ${this.formatState(this.agentStates.hermes)}`,
+      `  • ${t.tokens.agents.custom}Custom API${t.reset}  : ${this.formatState(this.agentStates.customApi)}`,
       `  • MCP Servers : ${this.formatState(this.agentStates.mcpServers)} (${mcpStatuses.filter((s) => s.enabled).length} configured)`,
-      `  • Active Tasks: ${dash.activeTasks} running / ${dash.totalTasks} total`,
+      `  • Team DAG    : ${teamSummary} (${dash.activeTasks} running / ${dash.totalTasks} total)`,
+      `  • Git Branch  : ${gitState.branch} (${gitState.modified.length} modified, ${gitState.untracked.length} untracked)`,
       hr,
     ].join('\n');
 
     const footer = [
       ` Mode: ${t.accent}${cfg.general.executionMode}${t.reset} ${t.muted}|${t.reset} Permissions: ${t.warning}${this.orchestrator.permissions.getMode()}${t.reset} ${t.muted}|${t.reset} Context: ${contextTokens}/${cfg.memory.maxContextTokens} tok ${t.muted}|${t.reset} Cost: ${costDisplay}`,
-      ` ${t.muted}${this.getKeybindingHint()} | /palette | /display ${this.displayMode}${t.reset}`,
+      ` ${t.muted}${this.getKeybindingHint()} | theme=${t.name} | layout=${this.layoutMode} | /display ${this.displayMode}${t.reset}`,
       hr,
     ].join('\n');
 
@@ -585,13 +646,11 @@ export class ShellGPTTerminalUI {
         };
       }
       if (sub === 'compact' || sub === 'expanded') {
-        this.displayMode = sub;
-        this.collapsedToolOutputs = sub === 'compact';
+        this.setDisplayMode(sub);
         return { handled: true, output: `Switched display mode to "${this.displayMode}".` };
       }
       if (sub === 'toggle') {
-        this.displayMode = this.displayMode === 'expanded' ? 'compact' : 'expanded';
-        this.collapsedToolOutputs = this.displayMode === 'compact';
+        this.setDisplayMode(this.displayMode === 'expanded' ? 'compact' : 'expanded');
         return { handled: true, output: `Switched display mode to "${this.displayMode}".` };
       }
       if (sub === 'collapse') {
@@ -634,7 +693,8 @@ export class ShellGPTTerminalUI {
           `- **/checkpoint [label] | /undo | /rewind | /rollback [checkpoint-id]** — Create or restore file checkpoints`,
           `- **/verify [command]** — Run verification pipeline`,
           `- **/dashboard | /usage | /budget** — Show observability, token usage, and credential budgets`,
-          `- **/theme <dark|light|custom|accessible>** — Switch TUI theme (NO_COLOR uses accessible)`,
+          `- **/theme [list|preview <id>|use <id>|import <file>|export <id> [file]]** — Manage 8+ terminal themes`,
+          `- **/layout <minimal|balanced|dashboard> | /logo <on|off> | /display <compact|expanded>** — Configure TUI layout`,
           `- **/exit | /quit** — Save session and exit`,
         ].join('\n'),
       };
@@ -2115,26 +2175,151 @@ export class ShellGPTTerminalUI {
       };
     }
 
-    if (cmd === '/theme') {
+    if (cmd === '/layout') {
       if (!sub) {
         return {
           handled: true,
-          output: `Current theme: "${this.theme.name}" (NO_COLOR=${Boolean(process.env.NO_COLOR)}). Options: dark, light, custom, accessible (or custom file in ~/.shellgpt/themes/<name>.json).`,
+          output: `Current layout: "${this.layoutMode}". Options: minimal | balanced | dashboard`,
         };
       }
-      if (sub === 'dark' || sub === 'light' || sub === 'custom' || sub === 'accessible') {
-        this.theme = this.resolveTheme(sub);
-        this.orchestrator.configManager.update((cfg) => {
-          cfg.general.theme = sub;
-        });
-        return { handled: true, output: `Switched TUI theme to "${sub}".` };
+      const parsed = LayoutModeSchema.safeParse(sub);
+      if (!parsed.success) {
+        return {
+          handled: true,
+          output: `Invalid layout "${sub}". Choose: minimal | balanced | dashboard`,
+        };
       }
-      const loadedCustom = this.resolveTheme(sub);
-      if (loadedCustom !== THEMES.dark || fs.existsSync(path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'themes', `${sub}.json`))) {
-        this.theme = loadedCustom;
-        return { handled: true, output: `Loaded custom TUI theme "${sub}" from ~/.shellgpt/themes/${sub}.json.` };
+      this.setLayoutMode(parsed.data);
+      return {
+        handled: true,
+        output: `Switched layout to "${parsed.data}" without altering conversation history.\n${await this.renderDashboardFrame()}`,
+      };
+    }
+
+    if (cmd === '/logo') {
+      if (!sub) {
+        return {
+          handled: true,
+          output: `ASCII logo is currently ${this.logoEnabled ? 'ON' : 'OFF'}. Use \`/logo on\` or \`/logo off\`.`,
+        };
       }
-      return { handled: true, output: `Unknown theme "${sub}". Options: dark, light, custom, accessible.` };
+      if (sub === 'on' || sub === 'off') {
+        this.setLogoEnabled(sub === 'on');
+        return { handled: true, output: `ASCII logo turned ${sub.toUpperCase()}.` };
+      }
+      return { handled: true, output: 'Usage: /logo on | off' };
+    }
+
+    if (cmd === '/theme') {
+      const cap = detectColorCapability();
+      const customThemesMap = this.loadCustomThemesMap();
+      const customList = Object.values(customThemesMap);
+      if (!sub) {
+        return {
+          handled: true,
+          output: `Current theme: "${this.theme.displayName}" (${this.theme.name}) | capability=${cap} | layout=${this.layoutMode} | logo=${this.logoEnabled ? 'on' : 'off'}. Use \`/theme list\`, \`/theme preview <id>\`, \`/theme use <id>\`, \`/theme import <file>\`, or \`/theme export <id> [file]\`.`,
+        };
+      }
+      if (sub === 'list') {
+        const all = listAvailableThemes(customList);
+        return {
+          handled: true,
+          output: [
+            `# ShellGPT Terminal Themes (${all.length} available, color=${cap})`,
+            ...all.map(
+              (th) =>
+                `- **${th.id}** (${th.displayName})${th.isDefault ? ' [default]' : ''}${th.id === this.theme.name ? ' [active]' : ''} — ${th.description}`,
+            ),
+          ].join('\n'),
+        };
+      }
+      if (sub === 'preview') {
+        const target = parts[2] || this.theme.name;
+        const def = resolveThemeDefinition(target, customThemesMap);
+        return { handled: true, output: renderThemePreview(def, cap) };
+      }
+      if (sub === 'import' && arg2) {
+        const src = path.resolve(this.orchestrator.workspaceDir, parts[2]);
+        if (!this.orchestrator.permissions.canReadPath(src) || !fs.existsSync(src)) {
+          return {
+            handled: true,
+            output: `Cannot read theme file "${parts[2]}" within workspace.`,
+          };
+        }
+        try {
+          const raw = this.orchestrator.permissions.safeReadFileSync(src, 256 * 1024).toString('utf8');
+          const parsed = CustomThemeFileSchema.parse(JSON.parse(raw));
+          const themesDir = path.join(this.orchestrator.configManager.getGlobalConfigDir(), 'themes');
+          fs.mkdirSync(themesDir, { recursive: true, mode: 0o700 });
+          const dest = path.join(themesDir, `${parsed.id}.json`);
+          if (fs.existsSync(dest) && fs.lstatSync(dest).isSymbolicLink()) {
+            throw new Error('Refusing symlinked theme destination.');
+          }
+          const fd = fs.openSync(
+            dest,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
+            0o600,
+          );
+          try {
+            fs.writeFileSync(fd, JSON.stringify(parsed, null, 2), 'utf8');
+          } finally {
+            fs.closeSync(fd);
+          }
+          this.theme = compileThemePalette(parsed, cap, parsed.id);
+          this.orchestrator.configManager.update((cfg) => {
+            cfg.general.theme = parsed.id;
+          });
+          return {
+            handled: true,
+            output: `Imported and activated theme "${parsed.displayName}" (${parsed.id}).`,
+          };
+        } catch (err) {
+          return {
+            handled: true,
+            output: `Failed to import theme: ${(err as Error).message}`,
+          };
+        }
+      }
+      if (sub === 'export') {
+        const targetName = parts[2] || this.theme.name;
+        const def = resolveThemeDefinition(targetName, customThemesMap);
+        const outRel = parts[3] || `${def.id}.theme.json`;
+        const absOut = path.resolve(this.orchestrator.workspaceDir, outRel);
+        if (!this.orchestrator.permissions.isPathWithinWorkspace(absOut) || this.orchestrator.permissions.isPathProtected(absOut)) {
+          return {
+            handled: true,
+            output: `Refusing theme export outside workspace or to protected path "${outRel}".`,
+          };
+        }
+        this.orchestrator.permissions.safeWriteFileSync(absOut, JSON.stringify(def, null, 2) + '\n');
+        return {
+          handled: true,
+          output: `Exported theme "${def.displayName}" (${def.id}) to ${path.relative(this.orchestrator.workspaceDir, absOut)}.`,
+        };
+      }
+      const targetName = sub === 'use' && arg2 ? parts[2] : parts[1];
+      const normalized = targetName.toLowerCase();
+      const existsInCatalog =
+        normalized in THEME_CATALOG ||
+        normalized === 'dark' ||
+        normalized === 'light' ||
+        normalized === 'custom' ||
+        normalized === 'accessible' ||
+        normalized in customThemesMap;
+      if (!existsInCatalog) {
+        return {
+          handled: true,
+          output: `Unknown theme "${targetName}". Run \`/theme list\` to inspect built-in and imported themes.`,
+        };
+      }
+      this.theme = this.resolveTheme(normalized);
+      this.orchestrator.configManager.update((cfg) => {
+        cfg.general.theme = normalized;
+      });
+      return {
+        handled: true,
+        output: `Switched TUI theme to "${this.theme.displayName}" (${this.theme.name}, color=${this.theme.capability}).`,
+      };
     }
 
     // Custom Markdown slash commands from .shellgpt/commands/*.md or .claude/commands/*.md

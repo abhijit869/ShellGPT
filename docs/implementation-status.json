@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "project": "ShellGPT",
-  "releaseTrack": "V6",
+  "releaseTrack": "V7",
   "version": "1.0.0",
-  "generatedAt": "2026-12-03T14:05:00Z",
+  "generatedAt": "2026-12-03T14:25:00Z",
   "statusCategories": [
     "LIVE_VERIFIED",
     "FIXTURE_VERIFIED",
@@ -289,6 +289,20 @@
         { "name": "PROPOSED->REVIEWED->APPROVED->ENABLED Skill Lifecycle, $ARGUMENTS, Selective Hunk Patch & Gated Self-Healing", "status": "UNIT_VERIFIED" },
         { "name": "Lazy CLI Startup Optimization (cli_subprocess_version 739.0ms -> 134.7ms)", "status": "UNIT_VERIFIED" },
         { "name": "V6 Red Team Round 3 Remediations (SG-21 review.json Path Lock, SG-22 verify live --export Bounds, SG-23 RepoIndex Parent Symlink Lock)", "status": "UNIT_VERIFIED" }
+      ]
+    },
+    {
+      "name": "V7 Unified Themes, Authenticated Local Service, Shared SDK & Optional Desktop/VSCode/Web Clients",
+      "package": "@shellgpt/ui-theme, @shellgpt/event-protocol, @shellgpt/local-service, @shellgpt/client-sdk, @shellgpt/desktop, @shellgpt/vscode, @shellgpt/web",
+      "status": "UNIT_VERIFIED",
+      "features": [
+        { "name": "8 Terminal Themes (Ultimate Fusion default), TrueColor/ANSI256/ANSI16/NO_COLOR/Mono, /layout minimal|balanced|dashboard, /logo, /theme list|preview|use|import|export", "status": "UNIT_VERIFIED" },
+        { "name": "Canonical Streaming Event Protocol v1 (21 events, seq ordering, secret redaction, replay cursor)", "status": "UNIT_VERIFIED" },
+        { "name": "Authenticated Loopback + Unix IPC Local Service (Bearer auth, Origin/Host checks, rate limit, session locks, cross-client permission prompts)", "status": "FIXTURE_VERIFIED" },
+        { "name": "Optional Desktop 3-Pane Shell & Restricted IPC Bridge (Tauri CSP, XSS Markdown sanitizer, metadata-blocked external links)", "status": "UNIT_VERIFIED" },
+        { "name": "Optional VS Code Extension (11 commands, Workspace Trust gate, scoped selection & diff review)", "status": "UNIT_VERIFIED" },
+        { "name": "Optional Loopback Web Dashboard (script-src 'self' CSP, no-referrer, no-store)", "status": "FIXTURE_VERIFIED" },
+        { "name": "V7 Red Team Round 4 Remediations (SG-24 Workspace Task Ownership & Port Pin, SG-25 Desktop System Dir/Metadata/Quote Escaping, SG-26 Web Cache/Referrer/Rate-Limit)", "status": "UNIT_VERIFIED" }
       ]
     },
     {

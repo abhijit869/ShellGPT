@@ -106,7 +106,9 @@ const DEFAULT_PALETTE_ENTRIES: PaletteEntry[] = [
   // Settings
   { command: '/mode', category: 'Settings', description: 'Switch execution mode (ask|plan|edit|agent|review|auto)', keywords: ['mode', 'execution', 'plan', 'agent'] },
   { command: '/config', category: 'Settings', description: 'View or update ShellGPT YAML configuration', keywords: ['config', 'yaml', 'settings'] },
-  { command: '/theme', category: 'Settings', description: 'Switch TUI theme (dark|light|custom|accessible)', keywords: ['theme', 'color', 'accessible', 'nocolor'] },
+  { command: '/theme', category: 'Settings', description: 'List, preview, switch, import, or export 8 terminal themes', keywords: ['theme', 'ultimate-fusion', 'cyberpunk', 'matrix', 'import', 'export'], usage: '/theme [list|preview <id>|use <id>|import <file>|export [id] [file]]' },
+  { command: '/layout', category: 'Settings', description: 'Switch TUI layout immediately without losing conversation', keywords: ['layout', 'minimal', 'balanced', 'dashboard'], usage: '/layout <minimal|balanced|dashboard>' },
+  { command: '/logo', category: 'Settings', description: 'Toggle ASCII logo branding in terminal header', keywords: ['logo', 'ascii', 'branding'], usage: '/logo <on|off>' },
   { command: '/output-style', category: 'Settings', description: 'Inspect or switch output formatting style', keywords: ['output-style', 'compact', 'verbose'] },
   { command: '/compat', category: 'Settings', description: 'Check Claude Code compatibility inventory and diagnostics', keywords: ['compat', 'claude', 'import'] },
 

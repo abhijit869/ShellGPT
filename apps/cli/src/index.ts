@@ -33,7 +33,7 @@ CORE COMMANDS:
   shellgpt doctor                Run comprehensive health diagnostics on all runtimes, providers, and MCP
   shellgpt runtime list|discover|doctor|check <id>|repair <id> [--dry-run] [--yes]
                                  Inspect 12-dimension readiness & safe repair plans for runtimes
-  shellgpt setup [runtime]       Run host-aware setup planner/wizard (--dry-run | --yes)
+  shellgpt setup [runtime]       Run host-aware setup planner/wizard (--dry-run | --yes | --report)
 
 PROVIDER COMMANDS:
   shellgpt provider list         List all configured LLM providers and endpoints
@@ -132,6 +132,7 @@ GLOBAL OPTIONS:
   --permissions <mode>           Permission mode override (read-only|ask|workspace-write|trusted-automation|sandbox)
   --agent <agent>                Agent override (antigravity|codex|hermes|auto|custom|local)
   --model <model>                Model override
+  shellgpt service [start|status|token] Manage authenticated local IPC/HTTP service
 `;
 }
 
@@ -483,7 +484,19 @@ export async function runCli(
 
       const dryRun = flags.has('--dry-run');
       const approved = flags.has('--yes');
+      const reportMode = flags.has('--report');
       const nonInteractive = flags.has('--non-interactive') || jsonOutput || !process.stdin.isTTY;
+
+      if (reportMode) {
+        const activation = await orchestrator.setupManager.generateHostActivationReport(
+          orchestrator.runtimeRegistry,
+          { probeNetwork: true },
+        );
+        return {
+          exitCode: 0,
+          stdout: jsonOutput ? JSON.stringify(activation, null, 2) : activation.markdownSummary,
+        };
+      }
 
       if (!targetArg && !dryRun && !nonInteractive) {
         const wiz = await runInteractiveSetupWizard(orchestrator);
@@ -1614,6 +1627,77 @@ export async function runCli(
         stdout: jsonOutput
           ? JSON.stringify(statusPayload, null, 2)
           : `ShellGPT v${SHELLGPT_VERSION} (commit=${gitHead}; remote registry not queried in offline mode).\n- Antigravity: ${statusPayload.runtimes.antigravity}\n- Codex: ${statusPayload.runtimes.codex}\n- Hermes: ${statusPayload.runtimes.hermes}\n- REA: ${statusPayload.runtimes.rea}`,
+      };
+    }
+
+    if (cmd === 'service') {
+      const tokenPath = path.join(workspaceDir, '.shellgpt', 'service.token');
+      const socketPath = path.join(workspaceDir, '.shellgpt', 'service.sock');
+      if (!sub || sub === 'status') {
+        const hasToken = fs.existsSync(tokenPath);
+        const hasSocket = fs.existsSync(socketPath);
+        const payload = {
+          workspaceDir,
+          tokenConfigured: hasToken,
+          tokenPath,
+          unixSocketExists: hasSocket,
+          socketPath,
+          mode: hasSocket ? 'running-or-stale-socket' : 'stopped',
+        };
+        return {
+          exitCode: 0,
+          stdout: jsonOutput
+            ? JSON.stringify(payload, null, 2)
+            : `Local Service: mode=${payload.mode}, socket=${socketPath}, tokenFile=${hasToken ? 'present' : 'absent'}`,
+        };
+      }
+      if (sub === 'token') {
+        return {
+          exitCode: 0,
+          stdout: fs.existsSync(tokenPath)
+            ? `Token path exists (${tokenPath}); secret value redacted in CLI output.`
+            : 'No service.token generated yet. Start local service first.',
+        };
+      }
+      if (sub === 'start') {
+        const { ShellGPTLocalService } = await import('@shellgpt/local-service');
+        const portFlagIdx = args.indexOf('--port');
+        const port = portFlagIdx >= 0 ? Number.parseInt(args[portFlagIdx + 1] || '0', 10) || 0 : 0;
+        const enableWeb = args.includes('--web');
+        const svc = new ShellGPTLocalService({
+          orchestrator,
+          host: '127.0.0.1',
+          port,
+          unixSocketPath: process.platform !== 'win32' ? socketPath : undefined,
+          enableWebDashboard: enableWeb,
+        });
+        const info = await svc.start();
+        if (args.includes('--once')) {
+          await svc.stop();
+          return {
+            exitCode: 0,
+            stdout: jsonOutput ? JSON.stringify(info, null, 2) : `Local service smoke start/stop OK at ${info.baseUrl}`,
+          };
+        }
+        process.stdout.write(
+          JSON.stringify({ status: 'listening', ...info }, null, 2) + '\n',
+        );
+        await new Promise<void>((resolve) => {
+          const onSig = () => {
+            process.off('SIGINT', onSig);
+            process.off('SIGTERM', onSig);
+            resolve();
+          };
+          process.on('SIGINT', onSig);
+          process.on('SIGTERM', onSig);
+        });
+        await svc.stop();
+        return { exitCode: 0, stdout: 'Local service stopped.' };
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Usage: shellgpt service [status | start [--port <n>] [--web] [--once] | token]',
       };
     }
 

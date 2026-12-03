@@ -12,7 +12,30 @@ import { BUILTIN_WORKER_ROLES } from '@shellgpt/agents';
 
 const rootDir = path.resolve(import.meta.dirname, '..');
 const packagesDir = path.join(rootDir, 'packages');
+const appsDir = path.join(rootDir, 'apps');
 const pkgList = fs.readdirSync(packagesDir);
+
+// Ensure local workspace package symlinks exist under node_modules/@shellgpt for direct node --test runs
+const scopeDir = path.join(rootDir, 'node_modules', '@shellgpt');
+if (fs.existsSync(path.join(rootDir, 'node_modules'))) {
+  fs.mkdirSync(scopeDir, { recursive: true });
+  for (const name of pkgList) {
+    const linkPath = path.join(scopeDir, name);
+    const targetRel = path.join('..', '..', 'packages', name);
+    if (!fs.existsSync(linkPath)) {
+      fs.symlinkSync(targetRel, linkPath);
+    }
+  }
+  for (const name of fs.existsSync(appsDir) ? fs.readdirSync(appsDir) : []) {
+    const appPkgJson = path.join(appsDir, name, 'package.json');
+    if (!fs.existsSync(appPkgJson)) continue;
+    const linkPath = path.join(scopeDir, name);
+    const targetRel = path.join('..', '..', 'apps', name);
+    if (!fs.existsSync(linkPath)) {
+      fs.symlinkSync(targetRel, linkPath);
+    }
+  }
+}
 
 console.log(`Building & verifying ShellGPT v${SHELLGPT_VERSION}...`);
 execFileSync(process.execPath, [path.join(rootDir, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], {

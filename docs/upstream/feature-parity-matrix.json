@@ -489,5 +489,22 @@
     "knownLimitations": [
       "External cloud/CLI runtimes remain BLOCKED until authenticated on a host terminal via shellgpt verify live --yes."
     ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "ShellGPT-V7",
+    "upstreamVersion": "1.0.0",
+    "featureIdentifier": "v7-themes-local-service-sdk-desktop-vscode-web",
+    "documentedBehavior": "8 terminal templates, centralized design tokens, dynamic layouts, v1 streaming event protocol, authenticated loopback/Unix IPC service, shared client SDK, Desktop/VS Code/Web clients, and Red Team V7",
+    "shellgptEquivalent": "packages/local-service/src/index.ts",
+    "supportedConfiguration": "shellgpt service|theme|layout|setup --report",
+    "implementationFile": "packages/ui-theme/src/index.ts",
+    "unitTest": "tests/unit/v7_clients_and_ux.test.ts",
+    "integrationTest": "tests/unit/v7_service_and_sdk.test.ts",
+    "securityTest": "tests/security/redteam_v7.test.ts",
+    "currentStatus": "UNIT_VERIFIED",
+    "knownLimitations": [
+      "Desktop Tauri Rust shell bundling requires cargo/rustc on host; TypeScript IPC bridge, CSP config, and HTML shell are verified locally. Live host external runtimes remain BLOCKED in container."
+    ]
   }
 ]

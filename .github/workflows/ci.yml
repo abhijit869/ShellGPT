@@ -35,6 +35,8 @@ jobs:
           node --no-warnings ./apps/cli/src/index.ts doctor --json
           node --no-warnings ./apps/cli/src/index.ts runtime list --json
           node --no-warnings ./apps/cli/src/index.ts setup --dry-run --json
+          node --no-warnings ./apps/cli/src/index.ts setup --report --json
+          node --no-warnings ./apps/cli/src/index.ts service status --json
           node --no-warnings ./apps/cli/src/index.ts runtime repair antigravity --dry-run --json
           node --no-warnings ./apps/cli/src/index.ts verify live --dry-run --json
           node --no-warnings ./apps/cli/src/index.ts palette --json

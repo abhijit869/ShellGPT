@@ -11,7 +11,11 @@ import {
 } from '@shellgpt/sandbox';
 import type { PermissionMode } from '@shellgpt/config';
 import type { PermissionEngine } from '@shellgpt/permissions';
-import type { SupportedRuntimeId } from './runtime-registry.ts';
+import type {
+  SupportedRuntimeId,
+  RuntimeCapabilityRegistry,
+  RuntimeCapabilityRecord,
+} from './runtime-registry.ts';
 
 export type HostEnvironmentKind =
   | 'windows'
@@ -766,6 +770,106 @@ export class SetupManager {
       manualAuthInstructions,
       setupPlan,
       diagnostic: execRes.diagnostic,
+    };
+  }
+
+  /**
+   * Produces a comprehensive cross-platform host activation report covering OS/WSL/container environment,
+   * blocked runtimes, exact manual auth prerequisites, and safe dry-run repair actions.
+   */
+  public async generateHostActivationReport(
+    registry: RuntimeCapabilityRegistry,
+    options: { probeNetwork?: boolean } = {},
+  ): Promise<{
+    generatedAt: string;
+    environment: HostEnvironmentProfile;
+    runtimes: Array<{
+      runtimeId: SupportedRuntimeId;
+      state: RuntimeCapabilityRecord['state'];
+      certificationLevel: string;
+      readyForLive: boolean;
+      requiresManualAuth: boolean;
+      repairStatus: string;
+      actions: string[];
+      manualAuthInstructions: string[];
+      diagnostic: string;
+    }>;
+    hostReadyCount: number;
+    blockedCount: number;
+    markdownSummary: string;
+  }> {
+    const env = await this.detectEnvironment({ probeNetwork: options.probeNetwork ?? true });
+    const discovery = await registry.discover({
+      refresh: true,
+      probeNetwork: options.probeNetwork ?? true,
+    });
+    const runtimes: Array<{
+      runtimeId: SupportedRuntimeId;
+      state: RuntimeCapabilityRecord['state'];
+      certificationLevel: string;
+      readyForLive: boolean;
+      requiresManualAuth: boolean;
+      repairStatus: string;
+      actions: string[];
+      manualAuthInstructions: string[];
+      diagnostic: string;
+    }> = [];
+
+    for (const rec of discovery.runtimes) {
+      const repair = await this.repairRuntime(rec.runtimeId, {
+        dryRun: true,
+        probeNetwork: false,
+        checkResult: {
+          state: rec.state,
+          binaryPath: rec.binaryPath,
+          symlinkTarget: rec.symlinkTarget,
+          brokenSymlink: rec.brokenSymlink,
+          diagnostic: rec.diagnostic,
+          remediation: rec.remediation,
+        },
+      });
+      runtimes.push({
+        runtimeId: rec.runtimeId,
+        state: rec.state,
+        certificationLevel: rec.dimensions.certificationLevel || 'NOT_CERTIFIED',
+        readyForLive: rec.state === 'READY_UNVERIFIED' || rec.state === 'LIVE_VERIFIED',
+        requiresManualAuth: repair.requiresManualAuth,
+        repairStatus: repair.status,
+        actions: repair.actions,
+        manualAuthInstructions: repair.manualAuthInstructions,
+        diagnostic: rec.diagnostic,
+      });
+    }
+
+    const hostReadyCount = runtimes.filter((r) => r.readyForLive).length;
+    const blockedCount = runtimes.filter((r) => !r.readyForLive && r.state !== 'DISABLED').length;
+    const markdownSummary = [
+      `# ShellGPT Host Activation Report`,
+      `- **OS / Environment**: ${env.os} / ${env.environmentKind} (${env.arch}) | Node ${env.nodeVersion}`,
+      `- **Writable Paths**: workspace=${env.writableDirs.workspace}, home=${env.writableDirs.home}, ~/.local/bin=${env.writableDirs.localBin}`,
+      `- **Network**: ${env.network.detail} (policy=${env.network.policy})`,
+      `- **Runtimes Ready for Live Check**: ${hostReadyCount}/${runtimes.length} (${blockedCount} blocked)`,
+      ``,
+      ...runtimes.map((r) =>
+        [
+          `## ${r.runtimeId} — \`${r.state}\` (cert=${r.certificationLevel})`,
+          `- Diagnostic: ${r.diagnostic}`,
+          `- Requires Manual Auth: ${r.requiresManualAuth}`,
+          ...(r.actions.length > 0 ? [`- Repair Plan: ${r.actions.join(' | ')}`] : []),
+          ...(r.manualAuthInstructions.length > 0
+            ? [`- Host Instructions:\n  ${r.manualAuthInstructions.join('\n  ')}`]
+            : []),
+        ].join('\n'),
+      ),
+    ].join('\n');
+
+    return {
+      generatedAt: new Date().toISOString(),
+      environment: env,
+      runtimes,
+      hostReadyCount,
+      blockedCount,
+      markdownSummary,
     };
   }
 }

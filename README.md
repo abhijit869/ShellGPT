@@ -39,9 +39,11 @@ ShellGPT is governed by the central **ShellGPT Agent Orchestration Engine (`Shel
 ./bin/shellgpt runtime check antigravity --json
 ./bin/shellgpt runtime repair antigravity --dry-run
 ./bin/shellgpt setup --dry-run
+./bin/shellgpt setup --report
 ./bin/shellgpt verify live --dry-run
 ./bin/shellgpt index build
 ./bin/shellgpt team auto "Implement feature and verify tests"
+./bin/shellgpt service status --json
 ./bin/shellgpt palette --json
 
 # 4. Select Primary Brain, Explain Routing, or Inspect Agents
@@ -91,6 +93,8 @@ npm run test:all
 | `/team <subcmd>` | Autonomous team workflows (`solo`, `pair`, `full`, `review`, `redteam`, `auto`, `pause`, `resume`, `cancel`) |
 | `/index <subcmd>` | Incremental local repository indexing (`build`, `status`, `search <q>`, `refresh`, `clear`) |
 | `/palette [query]` | Fuzzy-search 14 categories of ShellGPT commands (`/display compact\|expanded` toggles view) |
+| `/theme <subcmd>` | List, preview, switch, import, or export 8 templates (`ultimate-fusion` default) |
+| `/layout <mode>` | Switch `minimal`, `balanced` (default), or `dashboard` layout preserving conversation (`/logo on\|off`) |
 | `/profile <subcmd>` | Manage named credential profiles, budgets, and revocation (`list`, `add`, `use`, `budget`, `revoke`) |
 | `/agent <mode>` | Switch or inspect agents (`antigravity`, `codex`, `hermes`, `auto`, `status`, `route`) |
 | `/compat` / `/import` | Run Claude/Hermes compatibility diagnostics and dry-run imports |
@@ -105,6 +109,8 @@ npm run test:all
 
 ### Documentation
 
+- **[V7 Release Notes](docs/v7/RELEASE_NOTES.md)** & **[V7 Benchmarks](docs/v7/BENCHMARKS_V7.md)** — 8 terminal templates (`@shellgpt/ui-theme`), local IPC/HTTP+SSE service (`@shellgpt/local-service`), shared client SDK (`@shellgpt/client-sdk`), and optional Desktop / VS Code / loopback Web Dashboard.
+- **[Red Team Round 4 Report](docs/security/RED_TEAM_V7_REPORT.md)** (`SG-01`..`SG-26`) — Complete V4 through V7 security audits and regression suites.
 - **[V6 Release Notes](docs/v6/RELEASE_NOTES.md)**, **[V6 Benchmarks](docs/v6/BENCHMARKS_V6.md)**, & **[Clean Install Verification](docs/v6/CLEAN_INSTALL_VERIFICATION.md)** — V6 architecture additions, lazy startup optimizations, and standalone packaging.
 - **[Red Team Reports](docs/security/RED_TEAM_V6_REPORT.md)** (`SG-01`..`SG-23`) — Complete V4, V5 Round 2, and V6 Round 3 security findings and regression tests.
 - **[V5 Release Notes](docs/v5/RELEASE_NOTES.md)** & **[Upgrade Guide](docs/v5/UPGRADE_GUIDE.md)** — V5 architecture additions and live verification reports (`ANTIGRAVITY`, `CODEX`, `HERMES`, `REA`, `BENCHMARKS`).

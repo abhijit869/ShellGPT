@@ -350,6 +350,19 @@
     },
     {
       "type": "library",
+      "name": "@shellgpt/client-sdk",
+      "version": "1.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "name": "@shellgpt/config",
       "version": "1.0.0",
       "scope": "required",
@@ -376,6 +389,19 @@
     },
     {
       "type": "library",
+      "name": "@shellgpt/event-protocol",
+      "version": "1.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
       "name": "@shellgpt/hermes-bridge",
       "version": "1.0.0",
       "scope": "required",
@@ -390,6 +416,19 @@
     {
       "type": "library",
       "name": "@shellgpt/hooks",
+      "version": "1.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "@shellgpt/local-service",
       "version": "1.0.0",
       "scope": "required",
       "licenses": [
@@ -546,6 +585,19 @@
     {
       "type": "library",
       "name": "@shellgpt/tools",
+      "version": "1.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "@shellgpt/ui-theme",
       "version": "1.0.0",
       "scope": "required",
       "licenses": [

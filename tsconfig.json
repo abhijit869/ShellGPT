@@ -79,6 +79,27 @@
       ],
       "@shellgpt/router": [
         "./packages/router/src/index.ts"
+      ],
+      "@shellgpt/ui-theme": [
+        "./packages/ui-theme/src/index.ts"
+      ],
+      "@shellgpt/event-protocol": [
+        "./packages/event-protocol/src/index.ts"
+      ],
+      "@shellgpt/local-service": [
+        "./packages/local-service/src/index.ts"
+      ],
+      "@shellgpt/client-sdk": [
+        "./packages/client-sdk/src/index.ts"
+      ],
+      "@shellgpt/desktop": [
+        "./apps/desktop/src/index.ts"
+      ],
+      "@shellgpt/vscode": [
+        "./apps/vscode/src/index.ts"
+      ],
+      "@shellgpt/web": [
+        "./apps/web/src/index.ts"
       ]
     },
     "types": [

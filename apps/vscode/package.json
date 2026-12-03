@@ -1,0 +1,50 @@
+{
+  "name": "shellgpt-vscode",
+  "displayName": "ShellGPT",
+  "description": "Unified Multi-Agent AI Coding Companion (Antigravity, Codex, Hermes, Universal Model Studio & MCP)",
+  "version": "1.0.0",
+  "publisher": "shellgpt",
+  "type": "module",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "main": "./src/index.ts",
+  "exports": "./src/index.ts",
+  "categories": ["AI", "Chat", "Programming Languages"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "shellgpt.openChat", "title": "ShellGPT: Open Chat" },
+      { "command": "shellgpt.explainSelection", "title": "ShellGPT: Explain Selection" },
+      { "command": "shellgpt.fixSelection", "title": "ShellGPT: Fix Selection" },
+      { "command": "shellgpt.generateTests", "title": "ShellGPT: Generate Tests" },
+      { "command": "shellgpt.refactorSelection", "title": "ShellGPT: Refactor Selection" },
+      { "command": "shellgpt.reviewChanges", "title": "ShellGPT: Review Changes" },
+      { "command": "shellgpt.explainDiagnostics", "title": "ShellGPT: Explain Compiler Errors" },
+      { "command": "shellgpt.selectModel", "title": "ShellGPT: Select Model" },
+      { "command": "shellgpt.selectAgent", "title": "ShellGPT: Select Agent" },
+      { "command": "shellgpt.resumeSession", "title": "ShellGPT: Resume Session" },
+      { "command": "shellgpt.cancelTask", "title": "ShellGPT: Cancel Task" }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "shellgpt-sidebar",
+          "title": "ShellGPT",
+          "icon": "resources/shellgpt-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "shellgpt-sidebar": [
+        {
+          "type": "webview",
+          "id": "shellgpt.chatView",
+          "name": "ShellGPT Chat"
+        }
+      ]
+    }
+  }
+}

@@ -12,6 +12,10 @@ import {
   RoutingTaskTypeSchema,
   DataClassificationSchema,
 } from '../../router/src/index.ts';
+import {
+  ConfigThemeNameSchema,
+  LayoutModeSchema,
+} from '../../ui-theme/src/index.ts';
 
 export const ExecutionModeSchema = z.enum(['ask', 'plan', 'edit', 'agent', 'review', 'auto']);
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
@@ -146,7 +150,10 @@ export const ShellGPTConfigSchema = z.object({
       appName: z.string().default('ShellGPT'),
       executionMode: ExecutionModeSchema.default('auto'),
       defaultWorkspace: z.string().default('.'),
-      theme: z.enum(['dark', 'light', 'custom', 'accessible']).default('dark'),
+      theme: ConfigThemeNameSchema.default('ultimate-fusion'),
+      layout: LayoutModeSchema.default('balanced'),
+      asciiLogo: z.boolean().default(true),
+      displayMode: z.enum(['compact', 'expanded']).default('expanded'),
       streaming: z.boolean().default(true),
       defaultPermissionMode: PermissionModeSchema.default('ask'),
       outputStyle: z.string().min(1).regex(/^[a-zA-Z0-9._-]+$/).default('standard'),
@@ -158,7 +165,10 @@ export const ShellGPTConfigSchema = z.object({
       appName: 'ShellGPT',
       executionMode: 'auto',
       defaultWorkspace: '.',
-      theme: 'dark',
+      theme: 'ultimate-fusion',
+      layout: 'balanced',
+      asciiLogo: true,
+      displayMode: 'expanded',
       streaming: true,
       defaultPermissionMode: 'ask',
       outputStyle: 'standard',
