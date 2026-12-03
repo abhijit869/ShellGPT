@@ -18,10 +18,12 @@
   "scripts": {
     "shellgpt": "node --no-warnings ./apps/cli/src/index.ts",
     "start": "node --no-warnings ./apps/cli/src/index.ts",
-    "test": "node --no-warnings --test tests/unit/*.test.ts tests/integration/*.test.ts tests/e2e/*.test.ts",
+    "test": "node --no-warnings --test tests/unit/*.test.ts tests/integration/*.test.ts tests/e2e/*.test.ts tests/security/*.test.ts tests/compatibility/*.test.ts",
     "test:unit": "node --no-warnings --test tests/unit/*.test.ts",
     "test:integration": "node --no-warnings --test tests/integration/*.test.ts",
     "test:e2e": "node --no-warnings --test tests/e2e/*.test.ts",
+    "test:security": "node --no-warnings --test tests/security/*.test.ts",
+    "test:compatibility": "node --no-warnings --test tests/compatibility/*.test.ts",
     "test:python": "python3 -m unittest discover -s tests -v",
     "test:all": "npm run test && npm run test:python",
     "doctor": "node --no-warnings ./apps/cli/src/index.ts doctor",

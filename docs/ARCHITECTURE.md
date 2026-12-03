@@ -7,40 +7,46 @@ ShellGPT CLI / Terminal UI (apps/cli)
   │
   ├── Input & Command Parser (CLI subcommands + Interactive Slash Commands)
   ├── Session & Context Manager (packages/memory — SQLite DatabaseSync + Context Compaction)
-  ├── ShellGPT Central Orchestrator (packages/core — 17-step State Machine + Self-Healing Loop)
-  │     ├── Intelligent 7-Tier Router & Circuit Breaker
-  │     ├── Antigravity & Codex Instruction Bridge (packages/agents)
-  │     └── Parallel DAG Task Scheduler & Write-Conflict Detector
+  ├── ShellGPT Central Orchestrator (packages/core — 17-step State Machine + Self-Healing + Tool Effects Ledger)
+  │     ├── Intelligent 7-Tier Router (packages/router — Multi-Key Credential Profiles + /route explain)
+  │     ├── Antigravity, Codex & Hermes Instruction Bridge (packages/agents)
+  │     └── Parallel DAG Task Scheduler & Worktree Patch Integration
   ├── Agent & Provider Adapters
   │     ├── Google Antigravity Adapter (packages/adapters-antigravity + services/antigravity-sidecar)
   │     ├── OpenAI Codex Adapter (packages/adapters-codex)
+  │     ├── Hermes Agent ACP Adapter & Safe Importer (packages/adapters-hermes + packages/hermes-bridge)
   │     ├── Optional Claude Code Adapter (packages/adapters-claude + gateway.py + server.py)
-  │     └── Universal Provider Gateway (packages/providers — Asemprotic, OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, llama.cpp, vLLM)
-  ├── MCP Client & First-Class REA Integration
+  │     └── Universal Provider Gateway (packages/providers — 18+ providers, Gemini/Anthropic/Azure/OpenAI/Local)
+  ├── MCP Client, Server & REA Integration
   │     ├── Native MCP Client (packages/mcp — @modelcontextprotocol/client stdio / Streamable HTTP / SSE)
-  │     └── REA Reverse Engineering (packages/rea — morluto/rea rea-agents v6.10.1, 263 tools)
-  ├── Extensibility Engine
-  │     ├── Skills System (packages/skills — 13 native skills + REA ecosystem skill + progressive disclosure)
-  │     ├── Lifecycle Hook Engine (packages/hooks — trust-gated PreToolUse, PostToolUse, SessionStart, Stop, etc.)
-  │     └── Plugin Registry (packages/plugins — plugin.json bundles)
-  ├── Security & Permission Engine (packages/permissions — 5 modes, workspace boundaries, secret redaction, untrusted content isolation)
-  └── Coding & Git Toolkit (packages/tools — atomic file read/write/edit/patch, symbol search, Git worktrees, checkpoints)
+  │     ├── ShellGPT MCP Server (packages/mcp-server — permission-bounded delegate_to_agent)
+  │     └── REA Reverse Engineering (packages/rea — morluto/rea dynamic MCP integration)
+  ├── Compatibility & Extensibility Engine
+  │     ├── Claude Compatibility Engine (packages/claude-compat — native, compatible, hybrid, migration)
+  │     ├── Skills System (packages/skills — 13 native skills + dynamic ecosystem discovery)
+  │     ├── Lifecycle Hook Engine (packages/hooks — SHA-256 digest trust + PermissionEngine gating)
+  │     └── Plugin Quarantine Registry (packages/plugins — DISCOVERED->INSPECTED->VALIDATED->APPROVED->ENABLED)
+  ├── Security & Sandbox Kernel
+  │     ├── Permission & Policy Engine (packages/permissions — 5 modes, O_NOFOLLOW, network policy, secret redaction)
+  │     └── Subprocess Sandbox (packages/sandbox — buildScopedEnv allowlists, PGID kill, network proxy/unshare isolation)
+  └── Coding & Git Toolkit (packages/tools — MultiEdit, DeleteFile, NotebookEdit, WebFetch, Todo, worktree patches)
 ```
 
-## Four Execution Modes
+## Five Execution Modes
 
 1. **MODE A — Custom API Controller (`MODE_A_CUSTOM_API`)**:
-   - Triggered when a valid primary API provider (Asemprotic, OpenAI-compatible, Anthropic, Gemini, OpenRouter) is configured and healthy.
-   - The custom API model acts as the primary reasoning controller and delegates coding/research subtasks to Antigravity and Codex worker agents.
+   - Triggered when an authorized API provider (Asemprotic, OpenAI, Anthropic, Gemini, Azure OpenAI, OpenRouter, DeepSeek, etc.) is configured and healthy.
+   - Runs an 8-round tool-calling loop with `NATIVE_TOOL_SCHEMAS`, trusted hooks, `tool_effects` idempotency tracking, and subagent delegation.
 2. **MODE B — Antigravity Primary Brain (`MODE_B_ANTIGRAVITY_PRIMARY`)**:
-   - Triggered when no primary cloud API is configured and Google Antigravity (`agy` CLI / Python SDK) is installed and authenticated.
-   - Antigravity acts as the primary brain and delegates implementation, debugging, refactoring, and testing subtasks to OpenAI Codex via `delegate_to_codex`.
+   - Triggered when selected explicitly or when no primary API is configured and authenticated `agy` is ready.
+   - Delegates implementation, debugging, refactoring, and testing subtasks to Codex via canonical task envelopes.
 3. **MODE C — Codex Primary Brain (`MODE_C_CODEX_PRIMARY`)**:
-   - Triggered when the user selects `/agent codex` (`shellgpt agent use codex`) or when automatic fallback selects Codex.
-   - Codex acts as the primary coding agent and delegates research, architecture planning, and multi-file analysis subtasks to Google Antigravity via `delegate_to_antigravity`.
+   - Triggered via `/agent codex` or fallback policy when authenticated `codex` is ready.
+   - Delegates architecture/planning/analysis subtasks to Antigravity.
 4. **MODE D — Local Model Recovery (`MODE_D_LOCAL_RECOVERY`)**:
-   - Triggered when neither cloud APIs nor authenticated CLI agents are available, and a local LLM backend (Ollama, LM Studio, llama.cpp, vLLM) is online.
-   - Displays reduced-capability warnings when a local model lacks reliable native tool calling.
+   - Triggered when local Ollama, LM Studio, llama.cpp, or vLLM endpoints are online, with explicit reduced-capability warnings.
+5. **MODE E — Hermes Agent ACP (`MODE_E_HERMES_PRIMARY`)**:
+   - Triggered when authenticated Hermes ACP runtime (`hermes acp`) is selected or configured as fallback, routing permission prompts through `PermissionEngine`.
 
 ## Instruction Precedence & Canonical Task Envelope
 

@@ -1,8 +1,15 @@
 import { streamOpenAI, openAIHistory } from './openai-stream.ts';
-import { ModelRouter, type ModelCandidate, type RoutingRequest } from '../../router/src/index.ts';
+import {
+  ModelRouter,
+  type ModelCandidate,
+  type RoutingRequest,
+  type RoutingExplanation,
+} from '../../router/src/index.ts';
 import * as crypto from 'node:crypto';
 import {
   type ProviderProfile,
+  type CredentialProfile,
+  type ProviderCapabilityFlags,
   type ApiFormat,
   resolveAsemproticConfig,
   type SecretStore,
@@ -32,11 +39,14 @@ export interface ChatMessage {
 export interface GenerateRequest {
   requestId?: string;
   model?: string;
+  credentialProfileId?: string;
   messages: ChatMessage[];
   tools?: ToolDefinition[];
   toolChoice?: 'auto' | 'none' | 'required' | { name: string };
   maxTokens?: number;
   temperature?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high';
+  responseFormat?: { type: 'json_object' | 'json_schema'; schema?: Record<string, unknown> };
   stream?: boolean;
   signal?: AbortSignal;
 }
@@ -44,6 +54,7 @@ export interface GenerateRequest {
 export interface GenerateResponse {
   id: string;
   providerId: string;
+  credentialProfileId?: string;
   model: string;
   text: string;
   toolCalls: ToolCallRequest[];
@@ -65,6 +76,8 @@ export interface ProviderHealthStatus {
   availableModels: string[];
   supportsTools: boolean;
   supportsStreaming: boolean;
+  capabilities: ProviderCapabilityFlags;
+  activeCredentialProfileId?: string;
   latencyMs?: number;
   diagnostic: string;
   lastError?: string;
@@ -74,7 +87,8 @@ export interface ModelProvider {
   readonly id: string;
   readonly profile: ProviderProfile;
   initialize(): Promise<void>;
-  authenticate(): Promise<{ authenticated: boolean; detail: string }>;
+  getCapabilities(): ProviderCapabilityFlags;
+  authenticate(credentialProfileId?: string): Promise<{ authenticated: boolean; detail: string; profileId?: string }>;
   listModels(): Promise<string[]>;
   validateModel(model: string): Promise<boolean>;
   generate(request: GenerateRequest): Promise<GenerateResponse>;
@@ -94,37 +108,111 @@ export interface ModelProvider {
   healthCheck(): Promise<ProviderHealthStatus>;
 }
 
+const DEFAULT_CAPABILITY_PROFILES: Record<string, Partial<ProviderCapabilityFlags>> = {
+  openai: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: true, promptCaching: true, usageReporting: true, cancellation: true },
+  anthropic: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: false, images: true, reasoningControls: true, promptCaching: true, usageReporting: true, cancellation: true },
+  gemini: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: true, promptCaching: true, usageReporting: true, cancellation: true },
+  openrouter: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  'azure-openai': { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  deepseek: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: true, images: false, reasoningControls: true, promptCaching: true, usageReporting: true, cancellation: true },
+  groq: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  together: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: true, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  fireworks: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: true, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  mistral: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  qwen: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: true, reasoningControls: true, promptCaching: false, usageReporting: true, cancellation: true },
+  nvidia: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: false, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  ollama: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: true, images: true, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  lmstudio: { streaming: true, toolCalls: true, parallelTools: false, structuredOutput: false, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  llamacpp: { streaming: true, toolCalls: false, parallelTools: false, structuredOutput: true, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+  vllm: { streaming: true, toolCalls: true, parallelTools: true, structuredOutput: true, images: false, reasoningControls: false, promptCaching: false, usageReporting: true, cancellation: true },
+};
+
 export class UniversalHttpProvider implements ModelProvider {
   public readonly id: string;
   public readonly profile: ProviderProfile;
   private readonly secrets?: SecretStore;
+  private readonly credentialProfiles: CredentialProfile[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
   private totalSpendUsd = 0;
 
-  constructor(profile: ProviderProfile, secrets?: SecretStore) {
+  constructor(
+    profile: ProviderProfile,
+    secrets?: SecretStore,
+    credentialProfiles: CredentialProfile[] = [],
+  ) {
     this.id = profile.id;
     this.profile = profile;
     this.secrets = secrets;
+    this.credentialProfiles = credentialProfiles
+      .filter((c) => c.providerId === profile.id)
+      .sort((a, b) => a.priority - b.priority);
   }
 
   public async initialize(): Promise<void> {
-    // Initialization hook
+    // No-op initialization hook
   }
 
-  private resolveApiKey(): string | undefined {
+  public getCapabilities(): ProviderCapabilityFlags {
+    const base = DEFAULT_CAPABILITY_PROFILES[this.profile.type] || {};
+    const m = this.profile.capabilityMatrix;
+    return {
+      streaming: m?.streaming ?? (this.profile.streaming && (base.streaming ?? true)),
+      toolCalls: m?.toolCalls ?? (this.profile.capabilities.includes('tools') || (base.toolCalls ?? false)),
+      parallelTools: m?.parallelTools ?? (this.profile.capabilities.includes('parallel-tools') || (base.parallelTools ?? false)),
+      structuredOutput: m?.structuredOutput ?? (this.profile.capabilities.includes('structured-output') || (base.structuredOutput ?? false)),
+      images: m?.images ?? (this.profile.capabilities.includes('images') || (base.images ?? false)),
+      reasoningControls: m?.reasoningControls ?? (this.profile.capabilities.includes('reasoning') || (base.reasoningControls ?? false)),
+      contextLimit: m?.contextLimit ?? this.profile.contextBudget,
+      promptCaching: m?.promptCaching ?? (this.profile.capabilities.includes('prompt-caching') || (base.promptCaching ?? false)),
+      usageReporting: m?.usageReporting ?? (base.usageReporting ?? true),
+      cancellation: m?.cancellation ?? true,
+    };
+  }
+
+  public getCredentialProfiles(): CredentialProfile[] {
+    return [...this.credentialProfiles];
+  }
+
+  private resolveCredential(requestedProfileId?: string): {
+    key?: string;
+    profile?: CredentialProfile;
+    error?: string;
+  } {
+    const targetId = requestedProfileId || this.profile.activeCredentialProfileId;
+    if (this.credentialProfiles.length > 0) {
+      if (targetId) {
+        const chosen = this.credentialProfiles.find((c) => c.id === targetId);
+        if (!chosen) return { error: `Credential profile "${targetId}" is not registered for "${this.id}".` };
+        if (chosen.revoked || !chosen.enabled) return { profile: chosen, error: `Credential profile "${chosen.id}" is revoked or disabled.` };
+        if (chosen.budgetLimitUsd !== undefined && chosen.spentUsd >= chosen.budgetLimitUsd) {
+          return { profile: chosen, error: `Credential profile "${chosen.id}" reached its budget limit ($${chosen.budgetLimitUsd}).` };
+        }
+        const key = this.secrets?.getSecret(chosen.secretRef) || process.env[chosen.secretRef];
+        return key
+          ? { key, profile: chosen }
+          : { profile: chosen, error: `Missing credential secret "${chosen.secretRef}" for profile "${chosen.id}".` };
+      }
+
+      for (const candidate of this.credentialProfiles) {
+        if (candidate.revoked || !candidate.enabled) continue;
+        if (candidate.budgetLimitUsd !== undefined && candidate.spentUsd >= candidate.budgetLimitUsd) continue;
+        const key = this.secrets?.getSecret(candidate.secretRef) || process.env[candidate.secretRef];
+        if (key) return { key, profile: candidate };
+      }
+      return { error: `No active, non-revoked, within-budget credential profile found for "${this.id}".` };
+    }
+
     if (this.profile.type === 'asemprotic') {
-      return (
-        this.secrets?.getSecret('ASEMPROTIC_API_KEY') ||
-        process.env.ASEMPROTIC_API_KEY
-      );
+      return {
+        key: this.secrets?.getSecret('ASEMPROTIC_API_KEY') || process.env.ASEMPROTIC_API_KEY,
+      };
     }
     if (this.profile.apiKeyEnv) {
-      return (
-        this.secrets?.getSecret(this.profile.apiKeyEnv) ||
-        process.env[this.profile.apiKeyEnv]
-      );
+      return {
+        key: this.secrets?.getSecret(this.profile.apiKeyEnv) || process.env[this.profile.apiKeyEnv],
+      };
     }
-    return undefined;
+    return {};
   }
 
   private resolveEffectiveFormat(): {
@@ -138,7 +226,7 @@ export class UniversalHttpProvider implements ModelProvider {
       return {
         valid: asem.valid,
         format: asem.apiFormat,
-        baseUrl: asem.baseUrl,
+        baseUrl: asem.baseUrl?.replace(/\/+$/, ''),
         diagnostic: asem.diagnostic,
       };
     }
@@ -159,15 +247,22 @@ export class UniversalHttpProvider implements ModelProvider {
     };
   }
 
-  public async authenticate(): Promise<{ authenticated: boolean; detail: string }> {
+  public async authenticate(credentialProfileId?: string): Promise<{
+    authenticated: boolean;
+    detail: string;
+    profileId?: string;
+  }> {
     const resolved = this.resolveEffectiveFormat();
     if (!resolved.valid) {
       return { authenticated: false, detail: resolved.diagnostic };
     }
 
     const isLocal = ['ollama', 'lmstudio', 'llamacpp', 'vllm'].includes(this.profile.type);
-    const key = this.resolveApiKey();
-    if (!isLocal && !key) {
+    const cred = this.resolveCredential(credentialProfileId);
+    if (cred.error) {
+      return { authenticated: false, detail: cred.error, profileId: cred.profile?.id };
+    }
+    if (!isLocal && !cred.key) {
       return {
         authenticated: false,
         detail: `Missing API key (${this.profile.apiKeyEnv || 'API_KEY'}) for provider "${this.id}".`,
@@ -176,9 +271,10 @@ export class UniversalHttpProvider implements ModelProvider {
 
     return {
       authenticated: true,
+      profileId: cred.profile?.id,
       detail: isLocal
         ? `Local backend configured at ${resolved.baseUrl}`
-        : `Credentials present for ${this.id}`,
+        : `Credentials present for ${this.id}${cred.profile ? ` (profile=${cred.profile.id})` : ''}`,
     };
   }
 
@@ -190,6 +286,7 @@ export class UniversalHttpProvider implements ModelProvider {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
+    const cred = this.resolveCredential();
     try {
       if (resolved.format === 'ollama') {
         const res = await fetch(`${resolved.baseUrl}/api/tags`, {
@@ -200,10 +297,13 @@ export class UniversalHttpProvider implements ModelProvider {
         return (data.models || []).map((m) => m.name);
       }
 
+      if (resolved.format === 'azure-openai') {
+        return this.profile.defaultModel ? [this.profile.defaultModel] : [];
+      }
+
       if (resolved.format === 'openai') {
-        const key = this.resolveApiKey();
         const headers: Record<string, string> = { ...this.profile.headers };
-        if (key) headers.Authorization = `Bearer ${key}`;
+        if (cred.key) headers.Authorization = `Bearer ${cred.key}`;
         const res = await fetch(`${resolved.baseUrl}/models`, {
           headers,
           signal: controller.signal,
@@ -214,15 +314,16 @@ export class UniversalHttpProvider implements ModelProvider {
       }
 
       if (resolved.format === 'anthropic' || resolved.format === 'gemini') {
-        const key = this.resolveApiKey();
         const headers: Record<string, string> = { ...this.profile.headers };
-        if (key) headers[resolved.format === 'anthropic' ? 'x-api-key' : 'x-goog-api-key'] = key;
+        if (cred.key) headers[resolved.format === 'anthropic' ? 'x-api-key' : 'x-goog-api-key'] = cred.key;
         if (resolved.format === 'anthropic') headers['anthropic-version'] = '2023-06-01';
         const url = resolved.format === 'anthropic' ? `${resolved.baseUrl}/v1/models` : `${resolved.baseUrl}/models`;
         const res = await fetch(url, { headers, signal: controller.signal });
         if (!res.ok) return [];
-        const data = await res.json() as { data?: Array<{ id: string }>; models?: Array<{ name: string }> };
-        return resolved.format === 'anthropic' ? (data.data ?? []).map(m => m.id) : (data.models ?? []).map(m => m.name.replace(/^models\//, ''));
+        const data = (await res.json()) as { data?: Array<{ id: string }>; models?: Array<{ name: string }> };
+        return resolved.format === 'anthropic'
+          ? (data.data ?? []).map((m) => m.id)
+          : (data.models ?? []).map((m) => m.name.replace(/^models\//, ''));
       }
       return [];
     } catch {
@@ -239,6 +340,21 @@ export class UniversalHttpProvider implements ModelProvider {
     return models.includes(model);
   }
 
+  private computeCostUsd(totalTokens: number): number | 'unavailable' {
+    if (!this.profile.billable) return 0;
+    if (this.profile.costPerMillion === undefined) return 'unavailable';
+    return Number(((totalTokens * this.profile.costPerMillion) / 1_000_000).toFixed(6));
+  }
+
+  private recordSpend(cost: number | 'unavailable', profile?: CredentialProfile): void {
+    if (typeof cost === 'number' && cost > 0) {
+      this.totalSpendUsd += cost;
+      if (profile) {
+        profile.spentUsd = Number((profile.spentUsd + cost).toFixed(6));
+      }
+    }
+  }
+
   public estimateUsage(
     request: GenerateRequest,
     responseText: string,
@@ -247,15 +363,12 @@ export class UniversalHttpProvider implements ModelProvider {
     const inputTokens = estimateTokens(inputText);
     const outputTokens = estimateTokens(responseText);
     const totalTokens = inputTokens + outputTokens;
-    const estimatedCostUsd = this.profile.billable
-      ? this.profile.costPerMillion === undefined ? 'unavailable' as const : Number((totalTokens * this.profile.costPerMillion / 1_000_000).toFixed(6))
-      : 0;
     return {
       inputTokens,
       outputTokens,
       totalTokens,
       measurementType: 'estimated',
-      estimatedCostUsd,
+      estimatedCostUsd: this.computeCostUsd(totalTokens),
     };
   }
 
@@ -280,14 +393,17 @@ export class UniversalHttpProvider implements ModelProvider {
   }
 
   public async generate(request: GenerateRequest): Promise<GenerateResponse> {
+    request.signal?.throwIfAborted();
+
     const resolved = this.resolveEffectiveFormat();
     if (!resolved.valid || !resolved.baseUrl) {
       throw new Error(resolved.diagnostic);
     }
-    const auth = await this.authenticate();
+    const auth = await this.authenticate(request.credentialProfileId);
     if (!auth.authenticated) {
       throw new Error(auth.detail);
     }
+    const cred = this.resolveCredential(request.credentialProfileId);
 
     if (
       this.profile.budgetLimitUsd !== undefined &&
@@ -301,8 +417,13 @@ export class UniversalHttpProvider implements ModelProvider {
     const reqId = request.requestId || `req_${crypto.randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
     this.activeControllers.set(reqId, controller);
+    const onAbort = () => controller.abort();
     if (request.signal) {
-      request.signal.addEventListener('abort', () => controller.abort(), { once: true });
+      if (request.signal.aborted) {
+        this.activeControllers.delete(reqId);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      request.signal.addEventListener('abort', onAbort, { once: true });
     }
     const timer = setTimeout(() => controller.abort(), this.profile.timeoutMs);
 
@@ -312,56 +433,85 @@ export class UniversalHttpProvider implements ModelProvider {
         (this.profile.type === 'asemprotic'
           ? process.env.ASEMPROTIC_MODEL || this.profile.defaultModel
           : this.profile.defaultModel);
-      if (!model) throw new Error(`Provider "${this.id}" requires an explicitly configured or discovered model.`);
+      if (!model) {
+        throw new Error(`Provider "${this.id}" requires an explicitly configured or discovered model.`);
+      }
 
+      let response: GenerateResponse;
       if (resolved.format === 'anthropic') {
-        return await this.generateAnthropic(
+        response = await this.generateAnthropic(
+          resolved.baseUrl,
+          model,
+          request,
+          controller.signal,
+          cred.key,
+          cred.profile,
+        );
+      } else if (resolved.format === 'gemini') {
+        response = await this.generateGemini(
+          resolved.baseUrl,
+          model,
+          request,
+          controller.signal,
+          cred.key,
+          cred.profile,
+        );
+      } else if (resolved.format === 'ollama') {
+        response = await this.generateOllama(
           resolved.baseUrl,
           model,
           request,
           controller.signal,
         );
-      }
-      if (resolved.format === 'gemini') {
-        return await this.generateGemini(
+      } else if (resolved.format === 'azure-openai') {
+        const apiVersion = this.profile.apiVersion || '2024-10-21';
+        const azureUrl = `${resolved.baseUrl}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=${encodeURIComponent(apiVersion)}`;
+        response = await this.generateOpenAI(
+          azureUrl,
+          model,
+          request,
+          controller.signal,
+          cred.key,
+          cred.profile,
+          true,
+        );
+      } else {
+        response = await this.generateOpenAI(
           resolved.baseUrl,
           model,
           request,
           controller.signal,
+          cred.key,
+          cred.profile,
+          false,
         );
       }
-      if (resolved.format === 'ollama') {
-        return await this.generateOllama(
-          resolved.baseUrl,
-          model,
-          request,
-          controller.signal,
-        );
-      }
-      return await this.generateOpenAI(
-        resolved.baseUrl,
-        model,
-        request,
-        controller.signal,
-      );
+
+      return response;
     } finally {
       clearTimeout(timer);
+      request.signal?.removeEventListener('abort', onAbort);
       this.activeControllers.delete(reqId);
     }
   }
 
   private async generateOpenAI(
-    baseUrl: string,
+    baseUrlOrEndpoint: string,
     model: string,
     request: GenerateRequest,
     signal: AbortSignal,
+    apiKey?: string,
+    credProfile?: CredentialProfile,
+    isAzure = false,
   ): Promise<GenerateResponse> {
-    const key = this.resolveApiKey();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...this.profile.headers,
     };
-    if (key) headers.Authorization = `Bearer ${key}`;
+    if (apiKey) {
+      if (isAzure) headers['api-key'] = apiKey;
+      else headers.Authorization = `Bearer ${apiKey}`;
+    }
 
     const body: Record<string, unknown> = {
       model,
@@ -380,10 +530,15 @@ export class UniversalHttpProvider implements ModelProvider {
         },
       }));
     }
+    if (request.responseFormat) {
+      body.response_format = request.responseFormat.type === 'json_schema' && request.responseFormat.schema
+        ? { type: 'json_schema', json_schema: { name: 'output', schema: request.responseFormat.schema } }
+        : { type: 'json_object' };
+    }
 
-    const endpoint = baseUrl.endsWith('/chat/completions')
-      ? baseUrl
-      : `${baseUrl}/chat/completions`;
+    const endpoint = isAzure || baseUrlOrEndpoint.endsWith('/chat/completions')
+      ? baseUrlOrEndpoint
+      : `${baseUrlOrEndpoint}/chat/completions`;
 
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -421,32 +576,25 @@ export class UniversalHttpProvider implements ModelProvider {
     }));
 
     const hasMeasured = typeof data.usage?.prompt_tokens === 'number';
+    const totalTok = hasMeasured
+      ? (data.usage!.total_tokens ?? data.usage!.prompt_tokens! + (data.usage!.completion_tokens ?? 0))
+      : 0;
     const usage: GenerateResponse['usage'] = hasMeasured
       ? {
           inputTokens: data.usage!.prompt_tokens!,
           outputTokens: data.usage!.completion_tokens ?? 0,
-          totalTokens:
-            data.usage!.total_tokens ??
-            data.usage!.prompt_tokens! + (data.usage!.completion_tokens ?? 0),
+          totalTokens: totalTok,
           measurementType: 'measured',
-          estimatedCostUsd: this.profile.billable
-            ? Number(
-                (
-                  data.usage!.prompt_tokens! * 0.000003 +
-                  (data.usage!.completion_tokens ?? 0) * 0.000015
-                ).toFixed(6),
-              )
-            : 0,
+          estimatedCostUsd: this.computeCostUsd(totalTok),
         }
       : this.estimateUsage(request, text);
 
-    if (typeof usage.estimatedCostUsd === 'number') {
-      this.totalSpendUsd += usage.estimatedCostUsd;
-    }
+    this.recordSpend(usage.estimatedCostUsd, credProfile);
 
     return {
       id: data.id || `gen_${crypto.randomUUID().slice(0, 8)}`,
       providerId: this.id,
+      credentialProfileId: credProfile?.id,
       model,
       text,
       toolCalls,
@@ -460,18 +608,42 @@ export class UniversalHttpProvider implements ModelProvider {
     model: string,
     request: GenerateRequest,
     signal: AbortSignal,
+    apiKey?: string,
+    credProfile?: CredentialProfile,
   ): Promise<GenerateResponse> {
-    const key = this.resolveApiKey();
     const systemMsgs = request.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
       .join('\n\n');
+
     const chatMsgs = request.messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.content,
-      }));
+      .map((m) => {
+        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+          const blocks: Array<Record<string, unknown>> = [];
+          if (m.content) blocks.push({ type: 'text', text: m.content });
+          for (const tc of m.toolCalls) {
+            blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments });
+          }
+          return { role: 'assistant', content: blocks };
+        }
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: m.toolCallId || 'unknown',
+                content: m.content,
+              },
+            ],
+          };
+        }
+        return {
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.content,
+        };
+      });
 
     const body: Record<string, unknown> = {
       model,
@@ -495,7 +667,7 @@ export class UniversalHttpProvider implements ModelProvider {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': key || '',
+        'x-api-key': apiKey || '',
         'anthropic-version': '2023-06-01',
         ...this.profile.headers,
       },
@@ -536,24 +708,30 @@ export class UniversalHttpProvider implements ModelProvider {
     const text = textParts.join('\n');
     const inTok = data.usage?.input_tokens;
     const outTok = data.usage?.output_tokens ?? 0;
+    const totalTok = typeof inTok === 'number' ? inTok + outTok : 0;
+
+    const usage: GenerateResponse['usage'] =
+      typeof inTok === 'number'
+        ? {
+            inputTokens: inTok,
+            outputTokens: outTok,
+            totalTokens: totalTok,
+            measurementType: 'measured',
+            estimatedCostUsd: this.computeCostUsd(totalTok),
+          }
+        : this.estimateUsage(request, text);
+
+    this.recordSpend(usage.estimatedCostUsd, credProfile);
 
     return {
       id: data.id || `msg_${crypto.randomUUID().slice(0, 8)}`,
       providerId: this.id,
+      credentialProfileId: credProfile?.id,
       model,
       text,
       toolCalls,
       finishReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
-      usage:
-        typeof inTok === 'number'
-          ? {
-              inputTokens: inTok,
-              outputTokens: outTok,
-              totalTokens: inTok + outTok,
-              measurementType: 'measured',
-              estimatedCostUsd: Number(((inTok * 0.000003) + (outTok * 0.000015)).toFixed(6)),
-            }
-          : this.estimateUsage(request, text),
+      usage,
     };
   }
 
@@ -562,20 +740,66 @@ export class UniversalHttpProvider implements ModelProvider {
     model: string,
     request: GenerateRequest,
     signal: AbortSignal,
+    apiKey?: string,
+    credProfile?: CredentialProfile,
   ): Promise<GenerateResponse> {
-    const key = this.resolveApiKey();
+    const systemText = request.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n\n');
+
     const contents = request.messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      }));
+      .map((m) => {
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: m.name || 'tool',
+                  response: { content: m.content },
+                },
+              },
+            ],
+          };
+        }
+        return {
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        };
+      });
 
-    const endpoint = `${baseUrl}/models/${model}:generateContent${key ? `?key=${key}` : ''}`;
+    const body: Record<string, unknown> = { contents };
+    if (systemText) {
+      body.systemInstruction = { parts: [{ text: systemText }] };
+    }
+    if (request.tools && request.tools.length > 0) {
+      body.tools = [
+        {
+          functionDeclarations: request.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.inputSchema,
+          })),
+        },
+      ];
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...this.profile.headers,
+    };
+    if (apiKey) {
+      headers['x-goog-api-key'] = apiKey;
+    }
+
+    // Pass credentials via header rather than URL query strings to prevent log/proxy leakage.
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...this.profile.headers },
-      body: JSON.stringify({ contents }),
+      headers,
+      body: JSON.stringify(body),
       signal,
     });
 
@@ -613,23 +837,32 @@ export class UniversalHttpProvider implements ModelProvider {
         arguments: p.functionCall!.args || {},
       }));
 
+    const hasMeasured = typeof data.usageMetadata?.promptTokenCount === 'number';
+    const totalTok = hasMeasured
+      ? (data.usageMetadata!.totalTokenCount ??
+          data.usageMetadata!.promptTokenCount! + (data.usageMetadata!.candidatesTokenCount ?? 0))
+      : 0;
+    const usage: GenerateResponse['usage'] = hasMeasured
+      ? {
+          inputTokens: data.usageMetadata!.promptTokenCount!,
+          outputTokens: data.usageMetadata!.candidatesTokenCount ?? 0,
+          totalTokens: totalTok,
+          measurementType: 'measured',
+          estimatedCostUsd: this.computeCostUsd(totalTok),
+        }
+      : this.estimateUsage(request, text);
+
+    this.recordSpend(usage.estimatedCostUsd, credProfile);
+
     return {
       id: `gem_${crypto.randomUUID().slice(0, 8)}`,
       providerId: this.id,
+      credentialProfileId: credProfile?.id,
       model,
       text,
       toolCalls,
       finishReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
-      usage:
-        typeof data.usageMetadata?.promptTokenCount === 'number'
-          ? {
-              inputTokens: data.usageMetadata.promptTokenCount,
-              outputTokens: data.usageMetadata.candidatesTokenCount ?? 0,
-              totalTokens: data.usageMetadata.totalTokenCount ?? 0,
-              measurementType: 'measured',
-              estimatedCostUsd: 0,
-            }
-          : this.estimateUsage(request, text),
+      usage,
     };
   }
 
@@ -704,29 +937,56 @@ export class UniversalHttpProvider implements ModelProvider {
     request: GenerateRequest,
     onChunk: (delta: { text?: string; toolCall?: ToolCallRequest }) => void,
   ): Promise<GenerateResponse> {
+    request.signal?.throwIfAborted();
     const resolved = this.resolveEffectiveFormat();
     if (resolved.valid && resolved.baseUrl && resolved.format === 'openai' && this.profile.streaming) {
-      const auth = await this.authenticate();
+      const auth = await this.authenticate(request.credentialProfileId);
       if (!auth.authenticated) throw new Error(auth.detail);
+      const cred = this.resolveCredential(request.credentialProfileId);
       const model = request.model ?? this.profile.defaultModel;
       if (!model) throw new Error('Streaming requires a configured or discovered model.');
-      if (this.profile.budgetLimitUsd !== undefined && this.totalSpendUsd >= this.profile.budgetLimitUsd) throw new Error('Provider budget exhausted.');
+      if (this.profile.budgetLimitUsd !== undefined && this.totalSpendUsd >= this.profile.budgetLimitUsd) {
+        throw new Error('Provider budget exhausted.');
+      }
       const controller = new AbortController();
       const requestId = request.requestId ?? crypto.randomUUID();
       this.activeControllers.set(requestId, controller);
       const abort = () => controller.abort();
-      if (request.signal?.aborted) abort();
+      if (request.signal?.aborted) {
+        this.activeControllers.delete(requestId);
+        throw new DOMException('Aborted', 'AbortError');
+      }
       request.signal?.addEventListener('abort', abort, { once: true });
       const timer = setTimeout(abort, this.profile.timeoutMs);
-      const key = this.resolveApiKey();
       try {
-        return await streamOpenAI({
-          url: resolved.baseUrl.endsWith('/chat/completions') ? resolved.baseUrl : `${resolved.baseUrl}/chat/completions`,
-          headers: { ...this.profile.headers, 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-          providerId: this.id, model, request, signal: controller.signal,
-          maxTokens: this.profile.maxOutputTokens, temperature: this.profile.temperature, onChunk,
+        const res = await streamOpenAI({
+          url: resolved.baseUrl.endsWith('/chat/completions')
+            ? resolved.baseUrl
+            : `${resolved.baseUrl}/chat/completions`,
+          headers: {
+            ...this.profile.headers,
+            'Content-Type': 'application/json',
+            ...(cred.key ? { Authorization: `Bearer ${cred.key}` } : {}),
+          },
+          providerId: this.id,
+          model,
+          request,
+          signal: controller.signal,
+          maxTokens: this.profile.maxOutputTokens,
+          temperature: this.profile.temperature,
+          onChunk,
         });
-      } finally { clearTimeout(timer); request.signal?.removeEventListener('abort', abort); this.activeControllers.delete(requestId); }
+        res.credentialProfileId = cred.profile?.id;
+        if (typeof res.usage.totalTokens === 'number') {
+          res.usage.estimatedCostUsd = this.computeCostUsd(res.usage.totalTokens);
+          this.recordSpend(res.usage.estimatedCostUsd, cred.profile);
+        }
+        return res;
+      } finally {
+        clearTimeout(timer);
+        request.signal?.removeEventListener('abort', abort);
+        this.activeControllers.delete(requestId);
+      }
     }
     const response = await this.generate({ ...request, stream: false });
     if (response.text) {
@@ -742,6 +1002,7 @@ export class UniversalHttpProvider implements ModelProvider {
     const start = Date.now();
     const resolved = this.resolveEffectiveFormat();
     const auth = await this.authenticate();
+    const caps = this.getCapabilities();
 
     if (!resolved.valid || !auth.authenticated) {
       return {
@@ -749,39 +1010,34 @@ export class UniversalHttpProvider implements ModelProvider {
         healthy: false,
         authenticated: auth.authenticated,
         availableModels: [],
-        supportsTools: resolved.format !== 'unknown',
-        supportsStreaming: this.profile.streaming,
+        supportsTools: caps.toolCalls,
+        supportsStreaming: caps.streaming,
+        capabilities: caps,
+        activeCredentialProfileId: auth.profileId,
         diagnostic: !resolved.valid ? resolved.diagnostic : auth.detail,
       };
     }
 
     const isLocal = ['ollama', 'lmstudio', 'llamacpp', 'vllm'].includes(this.profile.type);
-    if (isLocal) {
-      const models = await this.listModels();
-      const healthy = models.length > 0;
-      return {
-        providerId: this.id,
-        healthy,
-        authenticated: healthy,
-        availableModels: models,
-        supportsTools: true,
-        supportsStreaming: true,
-        latencyMs: Date.now() - start,
-        diagnostic: healthy
-          ? `Local server online (${models.length} models: ${models.slice(0, 3).join(', ')})`
-          : `Local server at ${resolved.baseUrl} is unreachable or has no loaded models.`,
-      };
-    }
-
     const models = await this.listModels();
     const healthy = models.length > 0;
     return {
-      providerId: this.id, healthy, authenticated: healthy, availableModels: models,
-      supportsTools: this.profile.capabilities.includes('tools'), supportsStreaming: this.profile.streaming,
+      providerId: this.id,
+      healthy,
+      authenticated: isLocal ? healthy : true,
+      availableModels: models,
+      supportsTools: caps.toolCalls,
+      supportsStreaming: caps.streaming,
+      capabilities: caps,
+      activeCredentialProfileId: auth.profileId,
       latencyMs: Date.now() - start,
-      diagnostic: healthy
-        ? `${this.profile.name}: model catalog reachable; generation and model capabilities still require a request.`
-        : `${this.profile.name}: model catalog unavailable; credentials or endpoint could not be verified.`,
+      diagnostic: isLocal
+        ? healthy
+          ? `Local server online (${models.length} models: ${models.slice(0, 3).join(', ')})`
+          : `Local server at ${resolved.baseUrl} is unreachable or has no loaded models.`
+        : healthy
+          ? `${this.profile.name}: model catalog reachable (${models.length} model(s)); capabilities verified per profile.`
+          : `${this.profile.name}: model catalog unavailable; credentials or endpoint could not be verified.`,
     };
   }
 }
@@ -789,11 +1045,23 @@ export class UniversalHttpProvider implements ModelProvider {
 export class ProviderGateway {
   private readonly providers = new Map<string, ModelProvider>();
   private readonly secrets?: SecretStore;
+  private readonly credentialProfiles: CredentialProfile[] = [];
 
-  constructor(profiles: Record<string, ProviderProfile>, secrets?: SecretStore) {
+  constructor(
+    profiles: Record<string, ProviderProfile>,
+    secrets?: SecretStore,
+    credentialProfiles: Record<string, CredentialProfile> = {},
+  ) {
     this.secrets = secrets;
+    this.credentialProfiles = Object.values(credentialProfiles);
     for (const profile of Object.values(profiles)) {
-      this.registerProvider(new UniversalHttpProvider(profile, secrets));
+      this.registerProvider(
+        new UniversalHttpProvider(
+          profile,
+          secrets,
+          this.credentialProfiles.filter((c) => c.providerId === profile.id),
+        ),
+      );
     }
   }
 
@@ -821,36 +1089,121 @@ export class ProviderGateway {
     return results;
   }
 
-  public async routeModel(priorityOrder: string[], request: RoutingRequest & {
-    allowBillableFallback?: boolean; task?: 'chat' | 'coding' | 'planning' | 'review' | 'fast';
-  } = {}): Promise<{ provider: ModelProvider; health: ProviderHealthStatus; model: string } | undefined> {
+  private async buildRoutingCandidates(
+    priorityOrder: string[],
+    request: RoutingRequest & {
+      allowBillableFallback?: boolean;
+      task?: 'chat' | 'coding' | 'planning' | 'review' | 'fast';
+    },
+  ): Promise<{
+    candidates: ModelCandidate[];
+    healthById: Map<string, ProviderHealthStatus>;
+  }> {
     const candidates: ModelCandidate[] = [];
     const healthById = new Map<string, ProviderHealthStatus>();
     const localTypes = new Set(['ollama', 'lmstudio', 'llamacpp', 'vllm']);
+
     for (const provider of this.providers.values()) {
       const profile = provider.profile;
       const local = localTypes.has(profile.type);
-      if (!profile.enabled || (request.local !== undefined && request.local !== local) ||
-          (request.providerId && provider.id !== request.providerId) || request.excludeProviders?.includes(provider.id)) continue;
-      const authorized = !profile.billable || request.providerId === provider.id || request.allowBillableFallback === true;
-      if (!authorized) continue;
+      if (
+        !profile.enabled ||
+        (request.local !== undefined && request.local !== local) ||
+        (request.providerId && provider.id !== request.providerId) ||
+        request.excludeProviders?.includes(provider.id)
+      ) {
+        continue;
+      }
+
+      const authorized =
+        !profile.billable ||
+        request.providerId === provider.id ||
+        request.allowBillableFallback === true;
+
       const health = await provider.healthCheck();
       healthById.set(provider.id, health);
-      const taskModel = request.task === 'coding' ? profile.codingModel : request.task === 'planning' ? profile.planningModel
-        : request.task === 'review' ? profile.reviewModel : request.task === 'fast' ? profile.fastModel : undefined;
+
+      const taskType = request.taskType ?? request.task;
+      const taskModel =
+        taskType === 'coding'
+          ? profile.codingModel
+          : taskType === 'planning'
+            ? profile.planningModel
+            : taskType === 'review'
+              ? profile.reviewModel
+              : taskType === 'fast'
+                ? profile.fastModel
+                : undefined;
+
       const preferred = request.model ?? taskModel ?? profile.defaultModel;
-      const models = preferred ? health.availableModels.filter(m => m === preferred) : health.availableModels;
-      for (const model of models) candidates.push({
-        providerId: provider.id, model, enabled: profile.enabled, healthy: health.healthy,
-        authenticated: health.authenticated, authorized, local,
-        priority: priorityOrder.includes(provider.id) ? priorityOrder.indexOf(provider.id) : priorityOrder.length,
-        capabilities: profile.capabilities, contextTokens: profile.contextBudget,
-        costPerMillion: profile.costPerMillion, latencyMs: health.latencyMs,
-      });
+      const models = preferred
+        ? health.availableModels.filter((m) => m === preferred)
+        : health.availableModels;
+
+      const capsList = [...profile.capabilities];
+      if (health.capabilities.streaming && !capsList.includes('streaming')) capsList.push('streaming');
+      if (health.capabilities.toolCalls && !capsList.includes('tools')) capsList.push('tools');
+      if (health.capabilities.parallelTools && !capsList.includes('parallel-tools')) capsList.push('parallel-tools');
+      if (health.capabilities.structuredOutput && !capsList.includes('structured-output')) capsList.push('structured-output');
+      if (health.capabilities.images && !capsList.includes('images')) capsList.push('images');
+      if (health.capabilities.reasoningControls && !capsList.includes('reasoning')) capsList.push('reasoning');
+
+      for (const model of models) {
+        candidates.push({
+          providerId: provider.id,
+          model,
+          credentialProfileId: health.activeCredentialProfileId,
+          enabled: profile.enabled,
+          healthy: health.healthy,
+          authenticated: health.authenticated,
+          authorized,
+          revoked: false,
+          budgetExhausted: false,
+          dataSharingAllowed: profile.dataSharingAllowed ?? true,
+          enforcesExecutionRestrictions: true,
+          local,
+          priority: priorityOrder.includes(provider.id)
+            ? priorityOrder.indexOf(provider.id)
+            : priorityOrder.length,
+          capabilities: capsList,
+          taskTypes: taskModel === model && taskType ? [taskType] : [],
+          contextTokens: health.capabilities.contextLimit ?? profile.contextBudget,
+          costPerMillion: profile.costPerMillion,
+          latencyMs: health.latencyMs,
+          healthScore: health.healthy ? 100 : 0,
+        });
+      }
     }
+
+    return { candidates, healthById };
+  }
+
+  public async routeModel(
+    priorityOrder: string[],
+    request: RoutingRequest & {
+      allowBillableFallback?: boolean;
+      task?: 'chat' | 'coding' | 'planning' | 'review' | 'fast';
+    } = {},
+  ): Promise<{ provider: ModelProvider; health: ProviderHealthStatus; model: string } | undefined> {
+    const { candidates, healthById } = await this.buildRoutingCandidates(priorityOrder, request);
     const selected = new ModelRouter().select(candidates, request).selected;
     if (!selected) return undefined;
-    return { provider: this.providers.get(selected.providerId)!, health: healthById.get(selected.providerId)!, model: selected.model };
+    return {
+      provider: this.providers.get(selected.providerId)!,
+      health: healthById.get(selected.providerId)!,
+      model: selected.model,
+    };
+  }
+
+  public async explainRoute(
+    priorityOrder: string[],
+    request: RoutingRequest & {
+      allowBillableFallback?: boolean;
+      task?: 'chat' | 'coding' | 'planning' | 'review' | 'fast';
+    } = {},
+  ): Promise<RoutingExplanation> {
+    const { candidates } = await this.buildRoutingCandidates(priorityOrder, request);
+    return new ModelRouter().explain(candidates, request);
   }
 
   public async findHealthyCustomProvider(priorityOrder: string[]) {

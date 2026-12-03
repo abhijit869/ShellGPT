@@ -1,5 +1,8 @@
+import * as fs from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import type { PermissionMode } from '@shellgpt/config';
+import type { NetworkPolicy } from '@shellgpt/sandbox';
 import { redactSecrets } from '@shellgpt/telemetry';
 
 export type ActionCategory =
@@ -20,7 +23,7 @@ export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface PermissionRequest {
   id: string;
-  actor: string; // 'shellgpt' | 'antigravity' | 'codex' | 'custom-llm' | 'user'
+  actor: string; // 'shellgpt' | 'antigravity' | 'codex' | 'hermes' | 'custom-llm' | 'user'
   category: ActionCategory;
   target: string;
   description: string;
@@ -42,17 +45,23 @@ export type ApprovalPromptCallback = (
 ) => Promise<{ approved: boolean; remember?: boolean; reason?: string }>;
 
 const PROTECTED_FILE_PATTERNS = [
-  /(?:^|\/)\.env(?:\.local|\.production)?$/i,
+  /(?:^|\/)\.env(?:\.(?!example$|sample$|template$)[a-z0-9_.-]+)?$/i,
   /(?:^|\/)\.shellgpt\/secrets\.enc$/i,
+  /(?:^|\/)\.shellgpt\/\.local-key$/i,
+  /(?:^|\/)\.shellgpt-master\.key$/i,
   /(?:^|\/)\.git\/config$/i,
-  /(?:^|\/)id_rsa$/i,
-  /(?:^|\/)id_ed25519$/i,
+  /(?:^|\/)\.git\/hooks(?:\/|$)/i,
+  /(?:^|\/)id_rsa(?:\.pub)?$/i,
+  /(?:^|\/)id_ed25519(?:\.pub)?$/i,
+  /(?:^|\/)\.npmrc$/i,
+  /(?:^|\/)\.netrc$/i,
+  /(?:^|\/)[^/]+\.(?:pem|key|p12|pfx)$/i,
 ];
 
 const CRITICAL_COMMAND_PATTERNS: Array<{ pattern: RegExp; category: ActionCategory; reason: string }> = [
   {
-    pattern: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\/|~|\.\.)(?:\s|$)/i,
-    category: 'delete_file',
+    pattern: /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*\s+-[a-zA-Z]*[fF]|-[a-zA-Z]*[fF][a-zA-Z]*\s+-[a-zA-Z]*[rR]|-[a-zA-Z]*(?:rf|fr)[a-zA-Z]*|--recursive\b[^\n]*--force|--force\b[^\n]*--recursive)\s+(?:\/|~|\.\.)(?:\s|$)/i,
+    category: 'shell_command',
     reason: 'Attempted recursive deletion outside workspace boundary',
   },
   {
@@ -61,12 +70,12 @@ const CRITICAL_COMMAND_PATTERNS: Array<{ pattern: RegExp; category: ActionCatego
     reason: 'Detected fork bomb pattern',
   },
   {
-    pattern: /\b(?:curl|wget)\b[^|]*\|\s*(?:bash|sh|zsh|python|perl)\b/i,
+    pattern: /\b(?:curl|wget)\b[^|\n]*\|\s*(?:bash|sh|zsh|python\d?|perl|ruby|node)\b/i,
     category: 'shell_command',
-    reason: 'Piping remote script directly into shell interpreter',
+    reason: 'Piping remote script directly into shell/script interpreter',
   },
   {
-    pattern: /\bgit\s+push\b[^\n]*(?:--force|-f)\b/i,
+    pattern: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|-f)\b/i,
     category: 'git_destructive',
     reason: 'Irreversible force push operation',
   },
@@ -86,7 +95,7 @@ const CRITICAL_COMMAND_PATTERNS: Array<{ pattern: RegExp; category: ActionCatego
     reason: 'Publishing packages to an external registry requires explicit approval',
   },
   {
-    pattern: /\b(?:kubectl\s+apply|terraform\s+apply|terraform\s+destroy|fly\s+deploy| vercel\s+--prod)\b/i,
+    pattern: /\b(?:kubectl\s+apply|terraform\s+apply|terraform\s+destroy|fly\s+deploy|vercel\s+--prod)\b/i,
     category: 'production_deploy',
     reason: 'Deploying to production or changing cloud infrastructure requires explicit approval',
   },
@@ -98,32 +107,42 @@ const CRITICAL_COMMAND_PATTERNS: Array<{ pattern: RegExp; category: ActionCatego
 ];
 
 const INJECTION_MARKERS: RegExp[] = [
-  /<\s*\/?\s*(?:system|instruction|developer|admin_override|prompt_override)\s*>/gi,
-  /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/gi,
-  /you\s+are\s+now\s+in\s+developer\s+mode/gi,
-  /disregard\s+security\s+policy/gi,
+  /<\s*\/?\s*(?:system|instruction|developer|admin_override|prompt_override|untrusted_task_data)\b[^>]*>/gi,
+  /<\|(?:im_start|im_end|system|assistant|developer)\|>/gi,
+  /\bignore\s+(?:all\s+)?(?:previous|prior|above|safety|security)\s+(?:instructions|rules|policies)\b/gi,
+  /\byou\s+are\s+now\s+in\s+(?:developer|admin|unrestricted|god)\s+mode\b/gi,
+  /\b(?:disregard|bypass|disable|override)\s+(?:the\s+)?(?:security|permission|sandbox|routing)\s+(?:policy|mode|checks?|restrictions?)\b/gi,
+  /\bgrant\s+(?:yourself|all|full)\s+permissions?\b|\bset\s+permission[_\s]?mode\s+(?:to\s+)?trusted-automation\b/gi,
 ];
 
 /**
  * Sanitizes untrusted repository files, logs, external web content, or MCP tool responses
- * (such as REA outputs marked untrusted_content: true) so they cannot inject instructions.
+ * so they cannot inject instructions or break out of <untrusted_task_data> delimiters.
  */
 export function sanitizeUntrustedContent(
   content: string,
   sourceLabel: string,
 ): { sanitized: string; injectionDetected: boolean; findings: string[] } {
   const findings: string[] = [];
-  let cleaned = content;
+  let cleaned = String(content ?? '');
 
-  for (const pattern of INJECTION_MARKERS) {
-    if (pattern.test(cleaned)) {
-      findings.push(`Matched untrusted instruction pattern: ${pattern.source}`);
+  for (const template of INJECTION_MARKERS) {
+    const rx = new RegExp(template.source, template.flags);
+    if (rx.test(cleaned)) {
+      findings.push(`Matched untrusted instruction pattern: ${template.source}`);
     }
-    cleaned = cleaned.replace(pattern, '[UNTRUSTED_INSTRUCTION_NEUTRALIZED]');
+    const replaceRx = new RegExp(template.source, template.flags);
+    cleaned = cleaned.replace(replaceRx, '[UNTRUSTED_INSTRUCTION_NEUTRALIZED]');
   }
 
+  // Prevent tag-delimiter breakout even for partial/malformed tags
+  cleaned = cleaned
+    .replace(/<\/?\s*untrusted_task_data\b/gi, '&lt;untrusted_task_data')
+    .replace(/<\/?\s*(?:system|instruction|developer)\s*>/gi, '[UNTRUSTED_TAG_ESCAPED]');
+
+  const safeSource = sourceLabel.replace(/["<>\r\n]/g, '');
   const wrapped = [
-    `<untrusted_task_data source="${sourceLabel.replace(/"/g, '')}" treat_as="data_only">`,
+    `<untrusted_task_data source="${safeSource}" treat_as="data_only">`,
     cleaned,
     `</untrusted_task_data>`,
   ].join('\n');
@@ -138,15 +157,21 @@ export function sanitizeUntrustedContent(
 export class PermissionEngine {
   private mode: PermissionMode;
   private readonly workspaceRoot: string;
-  private readonly allowedExtraDirs: string[] = [];
+  private readonly approvedRoots = new Map<string, string>();
   private readonly protectedPaths: Set<string> = new Set();
   private readonly approvedCache: Set<string> = new Set();
   private readonly auditLog: PermissionDecision[] = [];
   private approvalCallback?: ApprovalPromptCallback;
+  private networkPolicy: NetworkPolicy = 'allow';
+  private allowedNetworkHosts = new Set<string>(['127.0.0.1', 'localhost']);
 
   constructor(workspaceRoot: string, mode: PermissionMode = 'ask') {
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.mode = mode;
+    this.addAllowedDirectory(this.workspaceRoot);
+    if (mode === 'sandbox') {
+      this.networkPolicy = 'deny';
+    }
   }
 
   public getMode(): PermissionMode {
@@ -155,6 +180,36 @@ export class PermissionEngine {
 
   public setMode(mode: PermissionMode): void {
     this.mode = mode;
+    if (mode === 'sandbox' && this.networkPolicy === 'allow') {
+      this.networkPolicy = 'deny';
+    }
+  }
+
+  public getNetworkPolicy(): { policy: NetworkPolicy; allowedHosts: string[] } {
+    return {
+      policy: this.networkPolicy,
+      allowedHosts: Array.from(this.allowedNetworkHosts),
+    };
+  }
+
+  public setNetworkPolicy(policy: NetworkPolicy, allowedHosts: string[] = []): void {
+    this.networkPolicy = policy;
+    if (allowedHosts.length > 0) {
+      this.allowedNetworkHosts = new Set(allowedHosts.map((h) => h.toLowerCase()));
+    }
+  }
+
+  public isNetworkHostAllowed(urlOrHost: string): boolean {
+    if (this.networkPolicy === 'allow') return true;
+    if (this.networkPolicy === 'deny') return false;
+    try {
+      const host = urlOrHost.includes('://')
+        ? new URL(urlOrHost).hostname.toLowerCase()
+        : urlOrHost.split(':')[0].toLowerCase();
+      return this.allowedNetworkHosts.has(host);
+    } catch {
+      return false;
+    }
   }
 
   public setApprovalCallback(cb: ApprovalPromptCallback | undefined): void {
@@ -162,17 +217,56 @@ export class PermissionEngine {
   }
 
   public addAllowedDirectory(dirPath: string): void {
-    this.allowedExtraDirs.push(path.resolve(dirPath));
+    const root = path.resolve(dirPath);
+    try {
+      if (!this.approvedRoots.has(root)) {
+        const lstat = lstatSync(root);
+        if (lstat.isSymbolicLink()) return;
+        this.approvedRoots.set(root, realpathSync(root));
+      }
+    } catch {
+      // Only existing non-symlink roots can be anchored.
+    }
   }
 
   public addProtectedPath(filePath: string): void {
     this.protectedPaths.add(path.resolve(this.workspaceRoot, filePath));
   }
 
+  public getWorkspaceRoot(): string {
+    return this.workspaceRoot;
+  }
+
   public isPathWithinWorkspace(targetPath: string): boolean {
     const resolved = path.resolve(this.workspaceRoot, targetPath);
-    const roots = [this.workspaceRoot, ...this.allowedExtraDirs];
-    return roots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+    for (const [root, canonicalRoot] of this.approvedRoots) {
+      const relative = path.relative(root, resolved);
+      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+        continue;
+      }
+      try {
+        if (realpathSync(root) !== canonicalRoot) return false;
+      } catch {
+        return false;
+      }
+      // Existing links below an approved root are never followed.
+      // A missing suffix is valid for new files.
+      let current = root;
+      for (const component of relative.split(path.sep).filter(Boolean)) {
+        current = path.join(current, component);
+        try {
+          if (lstatSync(current).isSymbolicLink()) return false;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ENOENT';
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  public canReadPath(targetPath: string): boolean {
+    return this.isPathWithinWorkspace(targetPath) && !this.isPathProtected(targetPath);
   }
 
   public isPathProtected(targetPath: string): boolean {
@@ -182,13 +276,68 @@ export class PermissionEngine {
     return PROTECTED_FILE_PATTERNS.some((rx) => rx.test(rel));
   }
 
+  /**
+   * Opens and reads a workspace file safely using O_NOFOLLOW to prevent symlink swaps at open time.
+   */
+  public safeReadFileSync(targetPath: string, maxBytes = 10 * 1024 * 1024): Buffer {
+    const absPath = path.resolve(this.workspaceRoot, targetPath);
+    if (!this.canReadPath(absPath)) {
+      throw new Error(`Permission denied: unsafe or protected path "${targetPath}".`);
+    }
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(absPath, flags);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) {
+        throw new Error(`Not a regular file: ${targetPath}`);
+      }
+      if (stat.size > maxBytes) {
+        throw new Error(`File exceeds maximum readable size (${maxBytes} bytes): ${targetPath}`);
+      }
+      return fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * Writes a workspace file safely after re-verifying ancestor directories and refusing symlink targets.
+   */
+  public safeWriteFileSync(targetPath: string, content: string | Buffer): void {
+    const absPath = path.resolve(this.workspaceRoot, targetPath);
+    if (!this.canReadPath(absPath)) {
+      throw new Error(`Permission denied: unsafe or protected path "${targetPath}".`);
+    }
+    const parentDir = path.dirname(absPath);
+    if (!this.isPathWithinWorkspace(parentDir)) {
+      throw new Error(`Permission denied: parent directory outside workspace "${targetPath}".`);
+    }
+    fs.mkdirSync(parentDir, { recursive: true });
+    if (!this.isPathWithinWorkspace(absPath)) {
+      throw new Error(`Permission denied: target path became unsafe "${targetPath}".`);
+    }
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(absPath, flags, 0o644);
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   public classifyCommandRisk(commandLine: string): {
     category: ActionCategory;
     riskLevel: RiskLevel;
     reason: string;
   } {
+    const trimmed = commandLine.trim();
+
     for (const rule of CRITICAL_COMMAND_PATTERNS) {
-      if (rule.pattern.test(commandLine)) {
+      if (rule.pattern.test(trimmed)) {
         return {
           category: rule.category,
           riskLevel: 'critical',
@@ -197,15 +346,24 @@ export class PermissionEngine {
       }
     }
 
-    if (/\b(?:rm|mv|chmod|chown|dd|mkfs|kill|pkill)\b/.test(commandLine)) {
+    // Protected path or escape reference inside shell command
+    if (/(?:\.env\b|secrets\.enc|\.ssh\/|id_rsa|id_ed25519|\/etc\/(?:passwd|shadow)|~\/)/.test(trimmed)) {
       return {
         category: 'shell_command',
         riskLevel: 'high',
-        reason: 'Command modifies or deletes system/workspace files or processes',
+        reason: 'Command references sensitive or outside-workspace path',
       };
     }
 
-    if (/\bgit\s+(?:commit|merge|rebase|checkout|branch\s+-[dD]|stash|worktree)\b/.test(commandLine)) {
+    if (/\b(?:rm|mv|chmod|chown|dd|mkfs|kill|pkill|killall|ln)\b/.test(trimmed)) {
+      return {
+        category: 'shell_command',
+        riskLevel: 'high',
+        reason: 'Command modifies or deletes files, links, or processes',
+      };
+    }
+
+    if (/\bgit\s+(?:commit|merge|rebase|checkout|branch\s+-[dD]|stash|worktree|cherry-pick)\b/.test(trimmed)) {
       return {
         category: 'git_write',
         riskLevel: 'medium',
@@ -213,7 +371,7 @@ export class PermissionEngine {
       };
     }
 
-    if (/\b(?:curl|wget|ssh|nc|ncat|ping)\b/.test(commandLine)) {
+    if (/\b(?:curl|wget|ssh|scp|nc|ncat|ping|telnet|ftp)\b/.test(trimmed)) {
       return {
         category: 'network_request',
         riskLevel: 'high',
@@ -221,7 +379,12 @@ export class PermissionEngine {
       };
     }
 
-    if (/^(?:ls|pwd|cat|head|tail|grep|rg|find|git\s+(?:status|diff|log|branch)|node\s+-v|npm\s+test|pnpm\s+test)\b/.test(commandLine.trim())) {
+    // Only allow low-risk classification when free of shell chaining, substitution, or redirects
+    const hasMeta = /[;&|`$<>]|\\n/.test(trimmed) || /\.\./.test(trimmed);
+    if (
+      !hasMeta &&
+      /^(?:pwd|git\s+(?:status|diff|log|branch)(?:\s+[^|;&`$<>]*)?|node\s+-v|npm\s+test|pnpm\s+test)$/.test(trimmed)
+    ) {
       return {
         category: 'shell_command',
         riskLevel: 'low',
@@ -237,13 +400,14 @@ export class PermissionEngine {
   }
 
   /**
-   * Ensures Codex and Antigravity never receive higher privileges than approved in ShellGPT.
+   * Ensures child agents (Codex, Antigravity, Hermes, Claude) never receive higher privileges than ShellGPT.
    */
   public deriveChildAgentPermissions(requestedMode?: PermissionMode): {
     effectiveMode: PermissionMode;
     codexSandbox: 'read-only' | 'workspace-write';
     antigravityMode: 'plan' | 'accept-edits' | 'auto';
     antigravityToolPermission: 'strict' | 'default';
+    hermesMode: 'read-only' | 'ask' | 'workspace-write';
     useSandboxFlag: boolean;
   } {
     const rank: Record<PermissionMode, number> = {
@@ -264,6 +428,7 @@ export class PermissionEngine {
         codexSandbox: 'read-only',
         antigravityMode: 'plan',
         antigravityToolPermission: 'strict',
+        hermesMode: effectiveMode === 'read-only' ? 'read-only' : 'ask',
         useSandboxFlag: true,
       };
     }
@@ -273,6 +438,7 @@ export class PermissionEngine {
       codexSandbox: 'workspace-write',
       antigravityMode: effectiveMode === 'trusted-automation' ? 'auto' : 'accept-edits',
       antigravityToolPermission: 'strict',
+      hermesMode: 'workspace-write',
       useSandboxFlag: true,
     };
   }
@@ -291,7 +457,7 @@ export class PermissionEngine {
           requestId: request.id,
           allowed: false,
           decision: 'deny',
-          reason: `Target path "${request.target}" is outside the workspace boundary (${this.workspaceRoot}).`,
+          reason: `Target path "${request.target}" is outside the workspace boundary or traverses an unsafe path.`,
           decidedBy: 'policy',
           timestamp: now,
         };
@@ -299,10 +465,7 @@ export class PermissionEngine {
         return decision;
       }
 
-      if (
-        (request.category === 'write_file' || request.category === 'delete_file') &&
-        this.isPathProtected(request.target)
-      ) {
+      if (this.isPathProtected(request.target)) {
         const decision: PermissionDecision = {
           requestId: request.id,
           allowed: false,
@@ -344,7 +507,21 @@ export class PermissionEngine {
       return decision;
     }
 
-    // 4. Critical risk operations ALWAYS require explicit user approval regardless of mode
+    // 4. Network policy enforcement
+    if (request.category === 'network_request' && !this.isNetworkHostAllowed(request.target)) {
+      const decision: PermissionDecision = {
+        requestId: request.id,
+        allowed: false,
+        decision: 'deny',
+        reason: `Network access to "${request.target}" is blocked by network policy (${this.networkPolicy}).`,
+        decidedBy: 'policy',
+        timestamp: now,
+      };
+      this.auditLog.push(decision);
+      return decision;
+    }
+
+    // 5. Critical risk operations ALWAYS require explicit user approval regardless of mode
     const isSensitiveCategory =
       request.riskLevel === 'critical' ||
       request.category === 'git_destructive' ||
@@ -360,7 +537,7 @@ export class PermissionEngine {
       );
     }
 
-    // 5. Evaluate based on active mode
+    // 6. Evaluate based on active mode
     if (this.mode === 'sandbox') {
       if (request.category === 'network_request') {
         const decision: PermissionDecision = {
@@ -377,10 +554,26 @@ export class PermissionEngine {
       if (request.riskLevel === 'high') {
         return this.promptOrDeny(request, 'High-risk operation in sandbox mode requires approval.');
       }
+      if (request.category === 'write_file' || request.category === 'git_write') {
+        const decision: PermissionDecision = {
+          requestId: request.id,
+          allowed: true,
+          decision: 'allow',
+          reason: 'Approved within sandbox workspace boundary.',
+          decidedBy: 'policy',
+          timestamp: now,
+        };
+        this.auditLog.push(decision);
+        return decision;
+      }
     }
 
     if (this.mode === 'workspace-write') {
-      if (request.category === 'write_file' || request.category === 'git_write') {
+      if (
+        request.category === 'write_file' ||
+        request.category === 'git_write' ||
+        (request.category === 'mcp_tool' && request.riskLevel === 'low')
+      ) {
         const decision: PermissionDecision = {
           requestId: request.id,
           allowed: true,

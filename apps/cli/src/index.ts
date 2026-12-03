@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { ClaudeConfigCompatibilityEngine, CompatibilityModeSchema, type EntryKind } from '../../../packages/claude-compat/src/index.ts';
+import { HermesCompatibilityBridge } from '@shellgpt/hermes-bridge';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   ShellGPTOrchestrator,
   classifyExecutionError,
@@ -41,25 +43,33 @@ PROVIDER COMMANDS:
   shellgpt provider remove <id>  Remove a custom provider profile
   shellgpt provider test [id]    Test connectivity and authentication for providers
   shellgpt provider use <id>     Select active primary API provider
+  shellgpt profile list          List named multi-key credential profiles and budgets
+  shellgpt profile add <id> <providerId> <secretRef> [priority] [budgetUsd]
+  shellgpt profile use <id>      Activate a credential profile for its provider
+  shellgpt profile budget <id> <usd>
+  shellgpt profile revoke|unrevoke <id>
   shellgpt model list [provider] List available models
   shellgpt model use <model>     Set active model override
 
 AGENT & BRAIN COMMANDS:
-  shellgpt brain <cmd>           Unified brain selector (auto | antigravity | codex | api | local | status | fallback | reset)
+  shellgpt brain <cmd>           Unified brain selector (auto | antigravity | codex | hermes | api | local | status | fallback | reset)
+  shellgpt route [explain]       Inspect or explain primary brain and model routing
   shellgpt agent list            List registered coding agents and worker roles
-  shellgpt agent use <agent>     Pin primary brain (antigravity | codex | auto | custom | local)
+  shellgpt agent use <agent>     Pin primary brain (antigravity | codex | hermes | auto | custom | local)
   shellgpt agent status          Show detailed installation and authentication status
   shellgpt agent run <agent> <prompt>
   shellgpt agent delegate <from> <to> <objective>
-  shellgpt agent cancel <taskId> Cancel a running agent task
+  shellgpt agent cancel <taskId> Cancel an active or tracked agent task
   shellgpt agent logs            Display recent agent execution logs
 
-MCP & REA COMMANDS:
+MCP, HERMES & REA COMMANDS:
   shellgpt mcp list              List configured MCP servers
+  shellgpt mcp server            Run ShellGPT stdio MCP server (delegate_to_agent)
   shellgpt mcp add <name> <commandOrUrl> [args...]
   shellgpt mcp remove <name>     Remove an MCP server
   shellgpt mcp test [name]       Connect and verify MCP server tool discovery
   shellgpt mcp doctor            Run full diagnostics across all configured MCP servers
+  shellgpt hermes                Inspect Hermes ACP runtime and compatibility bridge
   shellgpt rea status            Check REA (rea-agents) installation and MCP readiness
   shellgpt rea doctor            Run REA MCP doctor check (tools, prompts, catalog digest)
   shellgpt rea tools             List real discovered REA reverse-engineering tools
@@ -88,24 +98,32 @@ DEVELOPMENT COMMANDS:
   shellgpt undo [checkpointId]   Restore files from the most recent checkpoint
 
 MANAGEMENT COMMANDS:
-  shellgpt import claude [--dry-run] [--project|--global] [--settings|--skills|--agents|--commands|--mcp]
+  shellgpt import claude [--dry-run] [--project|--global] [--settings|--skills|--agents|--commands|--rules|--mcp]
+  shellgpt import hermes [--dry-run] [--hermes-home <dir>]
+  shellgpt compat scan|status|validate|report|diff
+  shellgpt upstream status|check  Show or verify the pinned upstream snapshot metadata
   shellgpt config sources|inspect|validate|effective [--compat native|claude-compatible|hybrid|migration]
   shellgpt config explain <key>  Explain compatible settings provenance
-  shellgpt config                Show validated workspace configuration
+  shellgpt config                Show redacted workspace configuration
   shellgpt skills                List discovered workspace, bundled, and ecosystem skills
-  shellgpt plugins               List discovered plugins
-  shellgpt hooks                 List registered lifecycle hooks
+  shellgpt plugins [subcmd]      Manage or approve/enable/inspect/uninstall plugins
+  shellgpt hooks [trust|untrust] Manage and approve SHA-pinned lifecycle hooks
+  shellgpt secret <set|list|delete> Manage encrypted credentials without printing secrets
+  shellgpt memory [stats|purge]  Inspect or purge SQLite session storage
+  shellgpt security | redteam    Inspect active security kernel and isolation controls
+  shellgpt verify [command]      Run lint/typecheck/test verification pipeline
   shellgpt permissions [mode]    View or update permission mode (read-only|ask|workspace-write|trusted-automation|sandbox)
   shellgpt logs                  View redacted JSONL telemetry logs
   shellgpt usage                 Display observability and cost/token dashboard
-  shellgpt update                Check runtime and package update status
+  shellgpt update                Inspect local repository & runtime installation status
 
 GLOBAL OPTIONS:
   -p, --prompt <text>            Run a single prompt non-interactively
   --json                         Format output as structured JSON
   --workspace <dir>              Target workspace directory (defaults to CWD)
   --mode <mode>                  Execution mode override (ask|plan|edit|agent|review|auto)
-  --agent <agent>                Agent override (antigravity|codex|auto|custom|local)
+  --permissions <mode>           Permission mode override (read-only|ask|workspace-write|trusted-automation|sandbox)
+  --agent <agent>                Agent override (antigravity|codex|hermes|auto|custom|local)
   --model <model>                Model override
 `;
 }
@@ -119,6 +137,7 @@ export async function runCli(
   let jsonOutput = false;
   let promptFlag: string | undefined;
   let modeOverride: ExecutionMode | undefined;
+  let permissionsOverride: PermissionMode | undefined;
   let agentOverride: string | undefined;
   let modelOverride: string | undefined;
 
@@ -134,6 +153,8 @@ export async function runCli(
       promptFlag = args[++i];
     } else if (a === '--mode' && args[i + 1]) {
       modeOverride = args[++i] as ExecutionMode;
+    } else if (a === '--permissions' && args[i + 1]) {
+      permissionsOverride = args[++i] as PermissionMode;
     } else if (a === '--agent' && args[i + 1]) {
       agentOverride = args[++i];
     } else if (a === '--model' && args[i + 1]) {
@@ -148,14 +169,72 @@ export async function runCli(
   }
 
   // Configuration inspection/import must not create sessions, discover runtimes or run hooks.
-  const earlyCommand = positional[0];
+  let earlyCommand = positional[0];
+  if (earlyCommand === 'upstream') {
+    if (positional.length !== 2 || (positional[1] !== 'status' && positional[1] !== 'check')) {
+      return { exitCode: 1, stdout: '', stderr: 'Usage: shellgpt upstream status|check' };
+    }
+    try {
+      const lock = new URL('../../../docs/upstream/commits.lock.json', import.meta.url);
+      const rawLock = fs.readFileSync(lock, 'utf8').trimEnd();
+      if (positional[1] === 'status') {
+        return { exitCode: 0, stdout: rawLock };
+      }
+      const parsed = JSON.parse(rawLock) as { repositories?: Record<string, { commitSha?: string; license?: string }> };
+      const repos = Object.entries(parsed.repositories || {});
+      const missingSha = repos.filter(([, meta]) => !meta.commitSha || meta.commitSha.length < 7).map(([name]) => name);
+      return {
+        exitCode: missingSha.length === 0 && repos.length >= 4 ? 0 : 1,
+        stdout: JSON.stringify({
+          verifiedRepositories: repos.map(([name, meta]) => ({
+            name,
+            commitSha: meta.commitSha,
+            license: meta.license,
+          })),
+          missingSha,
+        }, null, 2),
+      };
+    } catch {
+      return { exitCode: 1, stdout: '', stderr: 'The upstream snapshot lock is unavailable in this installation.' };
+    }
+  }
+  if (earlyCommand === 'compat') {
+    if (positional[1] === 'diff') {
+      const engine = new ClaudeConfigCompatibilityEngine(workspaceDir);
+      const diff = engine.diff();
+      return { exitCode: 0, stdout: JSON.stringify(diff, null, 2) };
+    }
+    const actions = new Map([
+      ['scan', 'inspect'],
+      ['status', 'effective'],
+      ['validate', 'validate'],
+      ['report', 'inspect'],
+    ]);
+    const action = actions.get(positional[1] ?? '');
+    const flags = positional.slice(2);
+    if (!action || (flags.length !== 0 && (flags.length !== 2 || flags[0] !== '--compat'))) {
+      return { exitCode: 1, stdout: '', stderr: 'Usage: shellgpt compat scan|status|validate|report|diff [--compat <mode>]' };
+    }
+    earlyCommand = 'config';
+    positional[1] = action;
+  }
   if (earlyCommand === 'import' || (earlyCommand === 'config' && positional[1])) {
     try {
+      if (earlyCommand === 'import' && positional[1] === 'hermes') {
+        const flags = positional.slice(2);
+        const dryRun = flags.includes('--dry-run');
+        const homeFlagIdx = flags.indexOf('--hermes-home');
+        const hermesHome = homeFlagIdx >= 0 ? flags[homeFlagIdx + 1] : undefined;
+        const bridge = new HermesCompatibilityBridge(workspaceDir, hermesHome);
+        const report = bridge.importHermes({ dryRun });
+        const hasConflicts = report.operations.some((o) => o.status === 'conflict');
+        return { exitCode: hasConflicts ? 1 : 0, stdout: JSON.stringify(report, null, 2) };
+      }
       const engine = new ClaudeConfigCompatibilityEngine(workspaceDir);
       if (earlyCommand === 'import') {
-        if (positional[1] !== 'claude') throw new Error('Usage: shellgpt import claude [--dry-run] [--project|--global] [--skills|--settings|--agents|--commands|--mcp]');
+        if (positional[1] !== 'claude') throw new Error('Usage: shellgpt import <claude|hermes> [--dry-run] [--project|--global] [--skills|--settings|--agents|--commands|--rules|--mcp]');
         const flags = positional.slice(2);
-        const valid = ['--dry-run', '--project', '--global', '--skills', '--agents', '--mcp', '--commands', '--settings'];
+        const valid = ['--dry-run', '--project', '--global', '--skills', '--agents', '--mcp', '--commands', '--settings', '--rules'];
         if (flags.some(f => !valid.includes(f)) || (flags.includes('--project') && flags.includes('--global'))) throw new Error('Invalid or conflicting import flags.');
         const kinds = flags.filter(f => !['--dry-run', '--project', '--global'].includes(f)).map(f => f.slice(2)) as EntryKind[];
         const result = engine.import({ dryRun: flags.includes('--dry-run'), global: flags.includes('--global'), kinds });
@@ -180,6 +259,9 @@ export async function runCli(
     workspaceDir,
     options.customConfigPath,
   );
+  if (permissionsOverride) {
+    orchestrator.permissions.setMode(permissionsOverride);
+  }
   const tui = new ShellGPTTerminalUI(orchestrator);
 
   try {
@@ -215,9 +297,10 @@ export async function runCli(
     }
 
     if (cmd === 'version') {
-      const [agy, codex] = await Promise.all([
+      const [agy, codex, hermes] = await Promise.all([
         orchestrator.antigravity.getStatus(),
         orchestrator.codex.getStatus(),
+        orchestrator.hermes.getStatus(),
       ]);
       const rea = orchestrator.rea.detectBinary();
       const info = {
@@ -225,19 +308,21 @@ export async function runCli(
         node: process.version,
         platform: process.platform,
         antigravity: agy.version || (agy.installed ? 'installed' : 'not-installed'),
-        codex: codex.version || (codex.installed ? 'installed (symlink)' : 'not-installed'),
+        codex: codex.version || (codex.symlinkPresent ? 'broken-symlink' : codex.installed ? 'installed' : 'not-installed'),
+        hermes: hermes.version || (hermes.installed ? 'installed' : 'not-installed'),
         rea: rea.version || 'not-installed',
       };
       return {
         exitCode: 0,
         stdout: jsonOutput
           ? JSON.stringify(info, null, 2)
-          : `ShellGPT v${info.shellgpt} (Node ${info.node} on ${info.platform})\n- Antigravity: ${info.antigravity}\n- OpenAI Codex: ${info.codex}\n- REA MCP: ${info.rea}`,
+          : `ShellGPT v${info.shellgpt} (Node ${info.node} on ${info.platform})\n- Antigravity: ${info.antigravity}\n- OpenAI Codex: ${info.codex}\n- Hermes Agent: ${info.hermes}\n- REA MCP: ${info.rea}`,
       };
     }
 
     if (cmd === 'init') {
       orchestrator.configManager.save();
+      orchestrator.configManager.ensureProjectScaffold();
       const instrPath = path.join(workspaceDir, '.shellgpt', 'instructions.md');
       if (!fs.existsSync(instrPath)) {
         fs.writeFileSync(
@@ -248,7 +333,7 @@ export async function runCli(
       }
       return {
         exitCode: 0,
-        stdout: `Initialized ShellGPT workspace in ${path.join(workspaceDir, '.shellgpt')}`,
+        stdout: `Initialized ShellGPT workspace in ${path.join(workspaceDir, '.shellgpt')} (config, instructions, rules, agents, commands, skills, workflows, hooks, plugins).`,
       };
     }
 
@@ -388,6 +473,7 @@ export async function runCli(
             timeoutMs: 120000,
             streaming: true,
             billable: false,
+            dataSharingAllowed: true,
           };
         });
         return {
@@ -432,6 +518,60 @@ export async function runCli(
       }
     }
 
+    if (cmd === 'profile') {
+      const cfg = orchestrator.configManager.get();
+      if (!sub || sub === 'list') {
+        const profiles = Object.values(cfg.credentialProfiles).map((p) => ({
+          ...p,
+          secretPresent: Boolean(orchestrator.configManager.secrets.getSecret(p.secretRef)),
+        }));
+        if (jsonOutput) {
+          return { exitCode: 0, stdout: JSON.stringify(profiles, null, 2) };
+        }
+        const slashRes = await tui.handleSlashCommand('/profile list');
+        return { exitCode: 0, stdout: slashRes.output };
+      }
+      if (sub === 'add') {
+        if (!positional[2] || !positional[3] || !positional[4]) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'Usage: shellgpt profile add <id> <providerId> <secretRef> [priority] [budgetUsd]',
+          };
+        }
+        const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
+        const invalidNum = slashRes.output.includes('finite numbers');
+        return {
+          exitCode: invalidNum ? 1 : 0,
+          stdout: invalidNum ? '' : slashRes.output,
+          stderr: invalidNum ? slashRes.output : undefined,
+        };
+      }
+      if ((sub === 'use' || sub === 'revoke' || sub === 'unrevoke') && positional[2]) {
+        const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
+        const failed = slashRes.output.includes('not found') || (sub === 'use' && slashRes.output.includes('is revoked'));
+        return {
+          exitCode: failed ? 1 : 0,
+          stdout: failed ? '' : slashRes.output,
+          stderr: failed ? slashRes.output : undefined,
+        };
+      }
+      if (sub === 'budget' && positional[2] && positional[3]) {
+        const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
+        const failed = slashRes.output.includes('not found') || slashRes.output.includes('non-negative');
+        return {
+          exitCode: failed ? 1 : 0,
+          stdout: failed ? '' : slashRes.output,
+          stderr: failed ? slashRes.output : undefined,
+        };
+      }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Usage: shellgpt profile <list|add|use|budget|revoke|unrevoke>',
+      };
+    }
+
     if (cmd === 'model') {
       if (sub === 'use' && positional[2]) {
         const m = positional[2];
@@ -453,6 +593,7 @@ export async function runCli(
         'auto',
         'antigravity',
         'codex',
+        'hermes',
         'api',
         'local',
         'status',
@@ -471,6 +612,21 @@ export async function runCli(
       return {
         exitCode: 0,
         stdout: jsonOutput ? JSON.stringify(res, null, 2) : res.output,
+      };
+    }
+
+    if (cmd === 'route') {
+      if (sub === 'explain') {
+        const explained = await orchestrator.explainRoute();
+        return {
+          exitCode: 0,
+          stdout: jsonOutput ? JSON.stringify(explained, null, 2) : `${explained.decision.reason}\n\n${explained.providerExplanation.summary}`,
+        };
+      }
+      const route = await orchestrator.resolveRoute();
+      return {
+        exitCode: 0,
+        stdout: jsonOutput ? JSON.stringify(route, null, 2) : `${route.mode}: ${route.primaryBrain} (model=${route.activeModel}) — ${route.reason}`,
       };
     }
 
@@ -506,9 +662,9 @@ export async function runCli(
       if (
         sub === 'use' &&
         positional[2] &&
-        ['antigravity', 'codex', 'auto', 'custom', 'local'].includes(positional[2])
+        ['antigravity', 'codex', 'hermes', 'auto', 'custom', 'local'].includes(positional[2])
       ) {
-        const target = positional[2] as 'antigravity' | 'codex' | 'auto' | 'custom' | 'local';
+        const target = positional[2] as 'antigravity' | 'codex' | 'hermes' | 'auto' | 'custom' | 'local';
         const res = await orchestrator.switchAgent(target);
         return {
           exitCode: 0,
@@ -551,9 +707,28 @@ export async function runCli(
       }
       if (sub === 'cancel' && positional[2]) {
         const taskId = positional[2];
-        const cancelled =
-          orchestrator.antigravity.cancelTask(taskId) ||
-          orchestrator.codex.cancelTask(taskId);
+        let cancelled = orchestrator.cancelActiveTask(taskId);
+        if (!cancelled) {
+          const tracked = orchestrator.memory.getActiveRun(taskId);
+          if (tracked && tracked.status === 'running') {
+            if (tracked.pid > 0 && tracked.pid !== process.pid) {
+              try {
+                process.kill(-tracked.pid, 'SIGTERM');
+                cancelled = true;
+              } catch {
+                try {
+                  process.kill(tracked.pid, 'SIGTERM');
+                  cancelled = true;
+                } catch {
+                  // Process already exited
+                }
+              }
+            }
+            orchestrator.memory.updateActiveRunStatus(taskId, 'cancelled');
+            orchestrator.memory.transitionTaskState(taskId, 'CANCELLED', 'Cancelled via shellgpt agent cancel');
+            cancelled = true;
+          }
+        }
         return {
           exitCode: 0,
           stdout: cancelled ? `Cancelled task ${taskId}.` : `Task ${taskId} is not active.`,
@@ -571,8 +746,21 @@ export async function runCli(
     }
 
     if (cmd === 'mcp') {
+      if (sub === 'server') {
+        await orchestrator.mcpServer.serveStdio();
+        return { exitCode: 0, stdout: '' };
+      }
       const slashRes = await tui.handleSlashCommand(`/mcp ${positional.slice(1).join(' ')}`);
       return { exitCode: 0, stdout: slashRes.output };
+    }
+
+    if (cmd === 'hermes') {
+      const slashRes = await tui.handleSlashCommand(`/hermes ${positional.slice(1).join(' ')}`);
+      return { exitCode: 0, stdout: slashRes.output };
+    }
+
+    if (cmd === 'status') {
+      return { exitCode: 0, stdout: await tui.renderDashboardFrame() };
     }
 
     if (cmd === 'rea') {
@@ -668,7 +856,6 @@ export async function runCli(
           stderr: 'Usage: shellgpt edit <file> <target> <replacement>',
         };
       }
-      orchestrator.permissions.setMode('workspace-write');
       const res = await orchestrator.toolkit.editFile(file, target, replacement, {
         sessionId: orchestrator.getActiveSession().id,
       });
@@ -681,20 +868,58 @@ export async function runCli(
     if (cmd === 'review') {
       const diffText = orchestrator.toolkit.gitDiff(positional[1]);
       const status = orchestrator.toolkit.gitStatus();
+      const mergeCheck = orchestrator.toolkit.gitValidateMerge();
+      const latestTests = orchestrator.memory.getTestResults(orchestrator.getActiveSession().id);
+      const changedFiles = Array.from(new Set([...status.modified, ...status.staged, ...status.untracked]));
+      const findings: string[] = [];
+      for (const rel of changedFiles.slice(0, 40)) {
+        try {
+          const content = orchestrator.permissions.safeReadFileSync(path.join(workspaceDir, rel), 256 * 1024).toString('utf8');
+          if (/(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})/.test(content)) {
+            findings.push(`Potential secret literal in ${rel}`);
+          }
+          if (/\beval\s*\(|new Function\s*\(/.test(content)) {
+            findings.push(`Dynamic code evaluation pattern in ${rel}`);
+          }
+        } catch {
+          // Ignore unreadable or protected files
+        }
+      }
+      if (mergeCheck.hasConflictMarkers) {
+        findings.push(mergeCheck.diagnostic);
+      }
+      if (latestTests.length === 0) {
+        findings.push('No verification test runs recorded in active session yet.');
+      } else if (latestTests.some((t) => !t.passed)) {
+        findings.push('One or more recorded session test runs failed.');
+      }
+      const summaryObj = {
+        branch: status.branch,
+        headCommit: status.headCommit || 'HEAD',
+        modifiedFiles: status.modified,
+        untrackedFiles: status.untracked,
+        diffBytes: diffText.length,
+        hasConflictMarkers: mergeCheck.hasConflictMarkers,
+        findings,
+      };
       return {
         exitCode: 0,
-        stdout: [
-          `# ShellGPT Code & Security Review`,
-          `- **Branch**: \`${status.branch}\` (${status.headCommit || 'HEAD'})`,
-          `- **Modified Files**: ${status.modified.join(', ') || 'none'}`,
-          `- **Diff Bytes**: ${diffText.length}`,
-        ].join('\n'),
+        stdout: jsonOutput
+          ? JSON.stringify(summaryObj, null, 2)
+          : [
+              `# ShellGPT Code & Security Review`,
+              `- **Branch**: \`${status.branch}\` (${status.headCommit || 'HEAD'})`,
+              `- **Changed Files**: ${changedFiles.join(', ') || 'none'}`,
+              `- **Diff Bytes**: ${diffText.length}`,
+              `- **Merge Conflicts**: ${mergeCheck.hasConflictMarkers ? mergeCheck.diagnostic : 'none'}`,
+              `- **Automated Findings (${findings.length})**:`,
+              ...(findings.length > 0 ? findings.map((f) => `  - ${f}`) : ['  - No automated static findings detected.']),
+            ].join('\n'),
       };
     }
 
     if (cmd === 'test') {
       const testCmd = positional.slice(1).join(' ') || 'npm test';
-      orchestrator.permissions.setMode('trusted-automation');
       const res = await orchestrator.toolkit.runCommand(testCmd);
       return {
         exitCode: res.exitCode ?? 1,
@@ -705,12 +930,23 @@ export async function runCli(
 
     if (cmd === 'build') {
       const buildCmd = positional.slice(1).join(' ') || 'npm run build';
-      orchestrator.permissions.setMode('trusted-automation');
       const res = await orchestrator.toolkit.runCommand(buildCmd);
       return {
         exitCode: res.exitCode ?? 1,
         stdout: res.stdout,
         stderr: res.stderr,
+      };
+    }
+
+    if (cmd === 'verify') {
+      const testCommand = positional.slice(1).join(' ') || undefined;
+      const res = await orchestrator.toolkit.runVerificationPipeline({
+        sessionId: orchestrator.getActiveSession().id,
+        testCommand,
+      });
+      return {
+        exitCode: res.verified ? 0 : 1,
+        stdout: JSON.stringify(res, null, 2),
       };
     }
 
@@ -733,11 +969,32 @@ export async function runCli(
     if (cmd === 'config') {
       return {
         exitCode: 0,
-        stdout: JSON.stringify(orchestrator.configManager.get(), null, 2),
+        stdout: JSON.stringify(orchestrator.configManager.getEffectiveRedacted(), null, 2),
       };
     }
 
-    if (cmd === 'skills' || cmd === 'plugins' || cmd === 'hooks' || cmd === 'permissions') {
+    if (cmd === 'secret') {
+      if (sub === 'set' && positional[2] && positional[3] !== undefined) {
+        orchestrator.configManager.secrets.setSecret(positional[2], positional[3]);
+        return { exitCode: 0, stdout: `Stored encrypted secret "${positional[2]}".` };
+      }
+      if (sub === 'delete' && positional[2]) {
+        const removed = orchestrator.configManager.secrets.deleteSecret(positional[2]);
+        return { exitCode: removed ? 0 : 1, stdout: removed ? `Deleted secret "${positional[2]}".` : `Secret "${positional[2]}" not found.` };
+      }
+      const keys = orchestrator.configManager.secrets.listSecretKeys();
+      return {
+        exitCode: 0,
+        stdout: jsonOutput ? JSON.stringify(keys, null, 2) : (keys.length > 0 ? keys.join('\n') : 'No secrets stored.'),
+      };
+    }
+
+    if (cmd === 'memory') {
+      const slashRes = await tui.handleSlashCommand(`/memory ${positional.slice(1).join(' ')}`);
+      return { exitCode: 0, stdout: slashRes.output };
+    }
+
+    if (cmd === 'skills' || cmd === 'plugins' || cmd === 'plugin' || cmd === 'hooks' || cmd === 'permissions' || cmd === 'security' || cmd === 'redteam') {
       const slashRes = await tui.handleSlashCommand(`/${positional.join(' ')}`);
       return { exitCode: 0, stdout: slashRes.output };
     }
@@ -761,9 +1018,37 @@ export async function runCli(
     }
 
     if (cmd === 'update') {
+      let gitHead = 'unknown';
+      try {
+        gitHead = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+          cwd: workspaceDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        gitHead = 'non-git';
+      }
+      const [agy, codex, hermes] = await Promise.all([
+        orchestrator.antigravity.getStatus(),
+        orchestrator.codex.getStatus(),
+        orchestrator.hermes.getStatus(),
+      ]);
+      const statusPayload = {
+        shellgptVersion: SHELLGPT_VERSION,
+        gitCommit: gitHead,
+        remoteCheck: 'offline-local-status',
+        runtimes: {
+          antigravity: agy.version || (agy.installed ? 'installed' : 'not-installed'),
+          codex: codex.version || (codex.installed ? 'installed' : 'not-installed'),
+          hermes: hermes.version || (hermes.installed ? 'installed' : 'not-installed'),
+          rea: orchestrator.rea.detectBinary().version || 'not-installed',
+        },
+      };
       return {
         exitCode: 0,
-        stdout: `ShellGPT v${SHELLGPT_VERSION} is up to date.`,
+        stdout: jsonOutput
+          ? JSON.stringify(statusPayload, null, 2)
+          : `ShellGPT v${SHELLGPT_VERSION} (commit=${gitHead}; remote registry not queried in offline mode).\n- Antigravity: ${statusPayload.runtimes.antigravity}\n- Codex: ${statusPayload.runtimes.codex}\n- Hermes: ${statusPayload.runtimes.hermes}\n- REA: ${statusPayload.runtimes.rea}`,
       };
     }
 
@@ -773,7 +1058,7 @@ export async function runCli(
       stderr: `Unknown command "${cmd}". Run \`shellgpt help\` for usage.`,
     };
   } finally {
-    await orchestrator.mcp.disconnectAll();
+    await orchestrator.shutdown();
   }
 }
 
@@ -782,9 +1067,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   runCli(process.argv.slice(2))
     .then((res) => {
       if (res.stdout) {
+        const activeTheme = process.env.NO_COLOR ? THEMES.accessible : THEMES.dark;
         const formatted = res.stdout.startsWith('{') || res.stdout.startsWith('[')
           ? res.stdout
-          : renderTerminalMarkdown(res.stdout, THEMES.dark);
+          : renderTerminalMarkdown(res.stdout, activeTheme);
         process.stdout.write(formatted + '\n');
       }
       if (res.stderr) {

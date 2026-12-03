@@ -1,0 +1,410 @@
+[
+  {
+    "acceptanceTest": 1,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "interactive-terminal",
+    "documentedBehavior": "interactive terminal",
+    "shellgptEquivalent": "apps/cli/src/tui.ts",
+    "supportedConfiguration": "dark, light, custom, accessible (NO_COLOR)",
+    "implementationFile": "apps/cli/src/tui.ts",
+    "unitTest": "tests/unit/dashboard_status.test.ts",
+    "integrationTest": null,
+    "securityTest": "tests/e2e/v4_acceptance.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Dashboard frame, NO_COLOR accessible theme, slash commands, multiline input, @file references, and SIGINT cancellation wired; interactive real-TTY prompt verified structurally via slash-handler & acceptance suite."
+    ]
+  },
+  {
+    "acceptanceTest": 2,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "custom-provider-streaming",
+    "documentedBehavior": "custom provider streaming",
+    "shellgptEquivalent": "packages/providers/src/openai-stream.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/providers/src/openai-stream.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v4_subsystems.test.ts",
+    "securityTest": null,
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Verified against local OpenAI-compatible HTTP/SSE, Gemini, and Anthropic fixtures; live internet API calls depend on user credentials."
+    ]
+  },
+  {
+    "acceptanceTest": 3,
+    "upstreamProduct": "hermes-agent",
+    "upstreamVersion": "c25002c03cbe66f4aabde39c1118e640c0847089",
+    "featureIdentifier": "credential-profiles",
+    "documentedBehavior": "credential profiles",
+    "shellgptEquivalent": "packages/config/src/index.ts",
+    "supportedConfiguration": "credentialProfiles in config.yaml",
+    "implementationFile": "packages/providers/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v4_subsystems.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Multi-key priority failover, spend accounting, revocation, and budget enforcement verified in ProviderGateway and ModelRouter."
+    ]
+  },
+  {
+    "acceptanceTest": 4,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "model-switch-context",
+    "documentedBehavior": "model switch context",
+    "shellgptEquivalent": "packages/memory/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": "tests/unit/saoe_and_contracts.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Provider-neutral context transfer envelope verified across Antigravity/Codex/Local switches."
+    ]
+  },
+  {
+    "acceptanceTest": 5,
+    "upstreamProduct": "Antigravity",
+    "upstreamVersion": null,
+    "featureIdentifier": "antigravity-primary",
+    "documentedBehavior": "antigravity primary",
+    "shellgptEquivalent": "packages/adapters-antigravity/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/adapters-antigravity/src/index.ts",
+    "unitTest": "tests/unit/saoe_and_contracts.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "BLOCKED",
+    "knownLimitations": [
+      "Protocol, PGID cancellation, and fake-CLI delegation verified; live authenticated Antigravity cloud turns are BLOCKED in read-only ~/.gemini/antigravity-cli container."
+    ]
+  },
+  {
+    "acceptanceTest": 6,
+    "upstreamProduct": "codex",
+    "upstreamVersion": "ec746e0366ab26dae37f3a24d46fc081238e4c05",
+    "featureIdentifier": "codex-primary",
+    "documentedBehavior": "codex primary",
+    "shellgptEquivalent": "packages/adapters-codex/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/adapters-codex/src/index.ts",
+    "unitTest": "tests/unit/saoe_and_contracts.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "BLOCKED",
+    "knownLimitations": [
+      "Protocol, read-only enforcement, and fake-CLI turns verified; host codex symlink target is unmounted in container."
+    ]
+  },
+  {
+    "acceptanceTest": 7,
+    "upstreamProduct": "Antigravity",
+    "upstreamVersion": null,
+    "featureIdentifier": "antigravity-to-codex",
+    "documentedBehavior": "antigravity to codex",
+    "shellgptEquivalent": "packages/core/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "PARTIAL",
+    "knownLimitations": [
+      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end; live cloud Antigravity -> Codex execution requires host auth."
+    ]
+  },
+  {
+    "acceptanceTest": 8,
+    "upstreamProduct": "codex",
+    "upstreamVersion": "ec746e0366ab26dae37f3a24d46fc081238e4c05",
+    "featureIdentifier": "codex-to-antigravity",
+    "documentedBehavior": "codex to antigravity",
+    "shellgptEquivalent": "packages/core/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": null,
+    "currentStatus": "PARTIAL",
+    "knownLimitations": [
+      "Canonical envelope & bidirectional fake-CLI delegation verified end-to-end; live cloud Codex -> Antigravity execution requires host auth."
+    ]
+  },
+  {
+    "acceptanceTest": 9,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "custom-api-worker-control",
+    "documentedBehavior": "custom api worker control",
+    "shellgptEquivalent": "packages/core/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v4_subsystems.test.ts",
+    "securityTest": null,
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Multi-turn Mode A tool-calling loop (8 rounds), NATIVE_TOOL_SCHEMAS validation, and delegate_to_agent MCP server verified via local HTTP/MCP fixtures."
+    ]
+  },
+  {
+    "acceptanceTest": 10,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "custom-api-fallback",
+    "documentedBehavior": "custom api fallback",
+    "shellgptEquivalent": "packages/router/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": "tests/unit/router_v3.test.ts",
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "SQLite tool_effects ledger halts duplicate retries on non-idempotent effects and propagates completed effects across recovery."
+    ]
+  },
+  {
+    "acceptanceTest": 11,
+    "upstreamProduct": "claude-code",
+    "upstreamVersion": "c154b0f86e6c25a5881b5ead2ad883bc33051f6d",
+    "featureIdentifier": "claude-config-scan",
+    "documentedBehavior": "claude config scan",
+    "shellgptEquivalent": "packages/claude-compat/src/index.ts",
+    "supportedConfiguration": "native, claude-compatible, hybrid, migration",
+    "implementationFile": "packages/claude-compat/src/index.ts",
+    "unitTest": "tests/unit/claude_compat.test.ts",
+    "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
+    "securityTest": null,
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Verified settings, rules, skills, commands, agents, quarantined MCP import, compat diff, and non-overwriting dry-run."
+    ]
+  },
+  {
+    "acceptanceTest": 12,
+    "upstreamProduct": "claude-code",
+    "upstreamVersion": "c154b0f86e6c25a5881b5ead2ad883bc33051f6d",
+    "featureIdentifier": "claude-skill",
+    "documentedBehavior": "claude skill",
+    "shellgptEquivalent": "packages/skills/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/skills/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "13 bundled skills + external skill loading with name traversal guard, O_NOFOLLOW, and untrusted sanitization verified."
+    ]
+  },
+  {
+    "acceptanceTest": 13,
+    "upstreamProduct": "claude-code",
+    "upstreamVersion": "c154b0f86e6c25a5881b5ead2ad883bc33051f6d",
+    "featureIdentifier": "approved-hook",
+    "documentedBehavior": "approved hook",
+    "shellgptEquivalent": "packages/hooks/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/hooks/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": null,
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "SHA-256 content-hash trust pinning, read-only blocking, PreToolUse/PostToolUse, and sandboxed process execution verified."
+    ]
+  },
+  {
+    "acceptanceTest": 14,
+    "upstreamProduct": "MCP",
+    "upstreamVersion": null,
+    "featureIdentifier": "mcp-discovery-invocation",
+    "documentedBehavior": "mcp discovery invocation",
+    "shellgptEquivalent": "packages/mcp/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/mcp-server/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v4_subsystems.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Both client (ask-mode gating, trust approval, timeouts, sanitization) and ShellGPTMcpServer (delegate_to_agent, tools/resources/prompts) verified."
+    ]
+  },
+  {
+    "acceptanceTest": 15,
+    "upstreamProduct": "rea",
+    "upstreamVersion": "504064c4b9af493dc23f8634ab8169c2953100a2",
+    "featureIdentifier": "rea-readiness",
+    "documentedBehavior": "rea readiness",
+    "shellgptEquivalent": "packages/rea/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/rea/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/live_mcp_and_providers.test.ts",
+    "securityTest": null,
+    "currentStatus": "BLOCKED",
+    "knownLimitations": [
+      "Authorization boundaries, sanitization, and stdio MCP protocol fixture verified; live rea binary is not installed in this container."
+    ]
+  },
+  {
+    "acceptanceTest": 16,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "parallel-merge",
+    "documentedBehavior": "parallel merge",
+    "shellgptEquivalent": "packages/agents/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/tools/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": null,
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "DAG cycle rejection, normalized conflict detection, and integrateWorktreeChanges git diff patch integration verified."
+    ]
+  },
+  {
+    "acceptanceTest": 17,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "repair-failing-build",
+    "documentedBehavior": "repair failing build",
+    "shellgptEquivalent": "packages/core/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": "tests/unit/orchestration.test.ts",
+    "integrationTest": "tests/unit/saoe_and_contracts.test.ts",
+    "securityTest": null,
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Bounded self-healing loop and strict verification pipeline (verified iff anyExecuted && !anyFailed) pass."
+    ]
+  },
+  {
+    "acceptanceTest": 18,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "session-restart",
+    "documentedBehavior": "session restart",
+    "shellgptEquivalent": "packages/memory/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/memory/src/index.ts",
+    "unitTest": "tests/unit/foundation.test.ts",
+    "integrationTest": "tests/unit/saoe_and_contracts.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "SQLite session persistence, workspace isolation, compaction, checkpoint restore, and orphaned task recovery verified."
+    ]
+  },
+  {
+    "acceptanceTest": 19,
+    "upstreamProduct": "claude-plugins-official",
+    "upstreamVersion": "e599fbcef8b361848e833ec5e3f5de10f450dac7",
+    "featureIdentifier": "plugin-quarantine",
+    "documentedBehavior": "plugin quarantine",
+    "shellgptEquivalent": "packages/plugins/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/plugins/src/index.ts",
+    "unitTest": null,
+    "integrationTest": null,
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Full quarantine state machine, SHA-256 tamper rejection, license/url/script inspection, and non-persistent MCP activation verified."
+    ]
+  },
+  {
+    "acceptanceTest": 20,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "filesystem-secret-boundary",
+    "documentedBehavior": "filesystem secret boundary",
+    "shellgptEquivalent": "packages/permissions/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/sandbox/src/index.ts",
+    "unitTest": "tests/unit/foundation.test.ts",
+    "integrationTest": null,
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "O_NOFOLLOW descriptor I/O, symlink rejection, protected paths, positive child env allowlists, and network proxy/policy enforcement verified."
+    ]
+  },
+  {
+    "acceptanceTest": 21,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "active-cancellation",
+    "documentedBehavior": "active cancellation",
+    "shellgptEquivalent": "packages/sandbox/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "packages/core/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/e2e/cli_scenarios.test.ts",
+    "securityTest": "tests/security/redteam_suite.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "PGID process-tree kill, abort propagation without fallback/circuit-breaker trip, and cross-process active_runs tracking verified."
+    ]
+  },
+  {
+    "acceptanceTest": 22,
+    "upstreamProduct": "ShellGPT",
+    "upstreamVersion": null,
+    "featureIdentifier": "all-advertised-commands",
+    "documentedBehavior": "all advertised commands",
+    "shellgptEquivalent": "apps/cli/src/index.ts",
+    "supportedConfiguration": null,
+    "implementationFile": "apps/cli/src/index.ts",
+    "unitTest": "tests/unit/saoe_and_contracts.test.ts",
+    "integrationTest": "tests/compatibility/claude_compat_v4.test.ts",
+    "securityTest": "tests/e2e/v4_acceptance.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Advertised CLI subcommands & TUI slash commands tested with non-escalating permissions and redacted config display."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "hermes-agent",
+    "upstreamVersion": "c25002c03cbe66f4aabde39c1118e640c0847089",
+    "featureIdentifier": "managed-hermes-runtime",
+    "documentedBehavior": "managed hermes runtime",
+    "shellgptEquivalent": "packages/adapters-hermes/src/index.ts",
+    "supportedConfiguration": "hermes acp stdio + import hermes",
+    "implementationFile": "packages/hermes-bridge/src/index.ts",
+    "unitTest": null,
+    "integrationTest": "tests/integration/v4_subsystems.test.ts",
+    "securityTest": "tests/compatibility/claude_compat_v4.test.ts",
+    "currentStatus": "VERIFIED",
+    "knownLimitations": [
+      "Managed ACP stdio boundary and Hermes compatibility importer verified against mock ACP/home fixtures; live hermes CLI absent in container."
+    ]
+  },
+  {
+    "acceptanceTest": null,
+    "upstreamProduct": "claude-code",
+    "upstreamVersion": "c154b0f86e6c25a5881b5ead2ad883bc33051f6d",
+    "featureIdentifier": "proprietary-claude-runtime-source",
+    "documentedBehavior": "proprietary claude runtime source",
+    "shellgptEquivalent": null,
+    "supportedConfiguration": null,
+    "implementationFile": null,
+    "unitTest": null,
+    "integrationTest": null,
+    "securityTest": null,
+    "currentStatus": "LICENSE_RESTRICTED",
+    "knownLimitations": [
+      "Use documented compatibility interfaces only."
+    ]
+  }
+]

@@ -1,4 +1,4 @@
-import { runtimeEnvironment } from '@shellgpt/config';
+import { buildScopedEnv, killProcessTree } from '@shellgpt/sandbox';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -24,8 +24,8 @@ export interface CodexTaskParameters {
     model?: string;
     readOnly?: boolean;
     allowDelegationToAntigravity?: boolean;
-    onStreamEvent?: (event: { type: string; raw: unknown }) => void;
-    signal?: AbortSignal;
+  onStreamEvent?: (event: { type: string; text?: string; raw: unknown }) => void;
+  signal?: AbortSignal;
 
 }
 
@@ -177,6 +177,7 @@ export class CodexAdapter implements AgentRuntime {
   public readonly agentId = 'codex';
   private readonly workspaceDir: string;
   private readonly binaryHint: string;
+  private readonly explicitDefaultModel?: string;
   private readonly defaultModel: string;
   private readonly permissions?: PermissionEngine;
   private readonly activeProcesses = new Map<string, ReturnType<typeof spawn>>();
@@ -193,8 +194,8 @@ export class CodexAdapter implements AgentRuntime {
   } = {}) {
     this.workspaceDir = path.resolve(options.workspaceDir || process.cwd());
     this.binaryHint = process.env.CODEX_BIN || options.binaryPath || 'codex';
-    this.defaultModel =
-      process.env.CODEX_MODEL || options.defaultModel || 'gpt-6-astra';
+    this.explicitDefaultModel = process.env.CODEX_MODEL || options.defaultModel;
+    this.defaultModel = this.explicitDefaultModel || 'configured-default';
     this.permissions = options.permissions;
   }
 
@@ -236,7 +237,7 @@ export class CodexAdapter implements AgentRuntime {
       agentId: this.agentId,
       displayName: 'OpenAI Codex',
       version: status.version,
-      available: status.installed,
+      available: status.installed && !status.symlinkPresent,
       authenticated: status.authenticated,
       supportsStreaming: status.supportsStreaming,
       supportsToolCalling: true,
@@ -295,6 +296,26 @@ export class CodexAdapter implements AgentRuntime {
     }
   }
 
+  public async shutdown(): Promise<void> {
+    await this.dispose();
+  }
+
+  private getScopedCodexEnv(denyNetwork = false): NodeJS.ProcessEnv {
+    return buildScopedEnv({
+      allowedEnvNames: [
+        'HOME',
+        'XDG_CONFIG_HOME',
+        'XDG_DATA_HOME',
+        'XDG_CACHE_HOME',
+        'CODEX_HOME',
+        'OPENAI_API_KEY',
+        'OPENAI_BASE_URL',
+        'CODEX_MODEL',
+      ],
+      denyNetwork,
+    });
+  }
+
   public inspectBinary(): {
     executable: boolean;
     symlinkPresent: boolean;
@@ -330,12 +351,23 @@ export class CodexAdapter implements AgentRuntime {
       } else {
         try {
           const found = execFileSync('which', [c], {
-            env: runtimeEnvironment(),
+            env: buildScopedEnv(),
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
           }).trim();
           if (found) {
-            return { executable: true, symlinkPresent: false, binaryPath: found };
+            const lstat = fs.lstatSync(found);
+            if (lstat.isSymbolicLink()) {
+              return {
+                executable: fs.existsSync(found),
+                symlinkPresent: true,
+                binaryPath: found,
+                symlinkTarget: fs.readlinkSync(found),
+              };
+            }
+            if (lstat.isFile()) {
+              return { executable: true, symlinkPresent: false, binaryPath: found };
+            }
           }
         } catch {
           continue;
@@ -350,14 +382,14 @@ export class CodexAdapter implements AgentRuntime {
     if (!info.executable) {
       if (info.symlinkPresent) {
         return {
-          installed: true,
+          installed: false,
           symlinkPresent: true,
           binaryPath: info.binaryPath,
           symlinkTarget: info.symlinkTarget,
           authenticated: false,
-          availableModels: [this.defaultModel],
-          supportsThreads: true,
-          supportsStreaming: true,
+          availableModels: [],
+          supportsThreads: false,
+          supportsStreaming: false,
           diagnostic: `Codex symlink detected at ${info.binaryPath} -> ${info.symlinkTarget}, but target directory is not mounted in current sandbox. Run in host terminal for live Codex execution.`,
         };
       }
@@ -372,10 +404,11 @@ export class CodexAdapter implements AgentRuntime {
       };
     }
 
+    const checkEnv = this.getScopedCodexEnv(false);
     let version = 'unknown';
     try {
       version = execFileSync(info.binaryPath!, ['--version'], {
-        env: runtimeEnvironment(),
+        env: checkEnv,
         encoding: 'utf8',
         timeout: 5000,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -387,7 +420,7 @@ export class CodexAdapter implements AgentRuntime {
     let authenticated = Boolean(process.env.OPENAI_API_KEY);
     try {
       const loginOut = execFileSync(info.binaryPath!, ['login', 'status'], {
-        env: runtimeEnvironment(),
+        env: checkEnv,
         encoding: 'utf8',
         timeout: 5000,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -400,6 +433,21 @@ export class CodexAdapter implements AgentRuntime {
       if (fs.existsSync(authJson)) authenticated = true;
     }
 
+    const discoveredModels: string[] = [];
+    if (this.explicitDefaultModel) discoveredModels.push(this.explicitDefaultModel);
+    try {
+      const codexCfg = path.join(os.homedir(), '.codex', 'config.toml');
+      if (fs.existsSync(codexCfg)) {
+        const rawCfg = fs.readFileSync(codexCfg, 'utf8');
+        const m = rawCfg.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+        if (m?.[1] && !discoveredModels.includes(m[1])) {
+          discoveredModels.push(m[1]);
+        }
+      }
+    } catch {
+      // Ignore unreadable user config
+    }
+
     return {
       installed: true,
       symlinkPresent: info.symlinkPresent,
@@ -407,7 +455,7 @@ export class CodexAdapter implements AgentRuntime {
       symlinkTarget: info.symlinkTarget,
       version,
       authenticated,
-      availableModels: [this.defaultModel, 'gpt-5-codex', 'o4-mini'],
+      availableModels: discoveredModels,
       supportsThreads: true,
       supportsStreaming: true,
       diagnostic: authenticated
@@ -433,7 +481,7 @@ export class CodexAdapter implements AgentRuntime {
   public cancelTask(taskId: string): boolean {
     const proc = this.activeProcesses.get(taskId);
     if (!proc) return false;
-    proc.kill('SIGKILL');
+    killProcessTree(proc);
     this.activeProcesses.delete(taskId);
     return true;
   }
@@ -451,6 +499,31 @@ export class CodexAdapter implements AgentRuntime {
   private async executeLegacyTask(params: CodexTaskParameters): Promise<CodexExecutionResult> {
     const taskId = params.taskId || `codex_${crypto.randomUUID().slice(0, 8)}`;
     const model = params.model || this.defaultModel;
+    if (params.signal?.aborted) {
+      return {
+        taskId,
+        threadId: params.threadId,
+        sessionRef: params.threadId || taskId,
+        status: 'cancelled',
+        model,
+        summary: 'Codex task was aborted before execution.',
+        responseText: '',
+        delegationRequests: [],
+        toolEvents: [],
+        filesModified: [],
+        commandsExecuted: [],
+        testOutcomes: [],
+        errors: ['Task cancelled'],
+        remainingIssues: ['Task aborted before execution'],
+        artifacts: [],
+        usage: {
+          inputTokens: 'unavailable',
+          outputTokens: 'unavailable',
+          measurementType: 'unavailable',
+        },
+        diagnostic: 'Codex task was aborted before execution.',
+      };
+    }
     const info = this.inspectBinary();
 
     if (!info.executable || !info.binaryPath) {
@@ -514,8 +587,7 @@ export class CodexAdapter implements AgentRuntime {
       '--color',
       'never',
       '--json',
-      '-m',
-      model,
+      ...(model && model !== 'configured-default' ? ['-m', model] : []),
       '--output-schema',
       schemaPath,
       '--output-last-message',
@@ -523,11 +595,9 @@ export class CodexAdapter implements AgentRuntime {
       '-',
     ];
 
-    const env = runtimeEnvironment();
-    delete env.ANTHROPIC_BASE_URL;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.SHELLGPT_API_KEY;
-    delete env.CLAUDECODE;
+    const denyNetwork =
+      sandboxMode === 'read-only' || this.permissions?.getMode() === 'sandbox';
+    const env = this.getScopedCodexEnv(denyNetwork);
 
     // Snapshot actual workspace files BEFORE Codex runs so we verify real disk changes (Phase 5)
     const beforeSnap = captureWorkspaceSnapshot(this.workspaceDir);
@@ -537,18 +607,20 @@ export class CodexAdapter implements AgentRuntime {
       const child = spawn(info.binaryPath!, args, {
         cwd: this.workspaceDir,
         env,
+        detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.activeProcesses.set(taskId, child);
 
+      const onAbort = () => {
+        killProcessTree(child);
+      };
       if (params.signal) {
-        params.signal.addEventListener(
-          'abort',
-          () => {
-            child.kill('SIGKILL');
-          },
-          { once: true },
-        );
+        if (params.signal.aborted) {
+          killProcessTree(child);
+        } else {
+          params.signal.addEventListener('abort', onAbort, { once: true });
+        }
       }
 
       let stdout = '';
@@ -560,8 +632,27 @@ export class CodexAdapter implements AgentRuntime {
         for (const line of text.split(/\r?\n/).filter(Boolean)) {
           try {
             const ev = JSON.parse(line) as Record<string, unknown>;
+            const itemObj =
+              typeof ev.item === 'object' && ev.item !== null
+                ? (ev.item as Record<string, unknown>)
+                : undefined;
+            const msgObj =
+              typeof ev.msg === 'object' && ev.msg !== null
+                ? (ev.msg as Record<string, unknown>)
+                : undefined;
+            const deltaText =
+              typeof ev.delta === 'string'
+                ? ev.delta
+                : typeof ev.text === 'string'
+                  ? ev.text
+                  : typeof itemObj?.text === 'string'
+                    ? itemObj.text
+                    : typeof msgObj?.delta === 'string'
+                      ? msgObj.delta
+                      : undefined;
             params.onStreamEvent?.({
               type: String(ev.type || 'event'),
+              text: deltaText,
               raw: ev,
             });
           } catch {
@@ -574,10 +665,14 @@ export class CodexAdapter implements AgentRuntime {
         stderr += chunk.toString('utf8');
       });
 
+      child.stdin.on('error', () => {
+        // Ignore EPIPE on early termination
+      });
       child.stdin.write(fullPrompt);
       child.stdin.end();
 
       child.on('close', (code) => {
+        if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         // Verify actual filesystem changes rather than trusting generated text response (Phase 5)
         const afterSnap = captureWorkspaceSnapshot(this.workspaceDir);
@@ -745,6 +840,7 @@ export class CodexAdapter implements AgentRuntime {
       });
 
       child.on('error', (err) => {
+        if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         fs.rmSync(tempDir, { recursive: true, force: true });
         resolve({
@@ -808,6 +904,7 @@ export class CodexAdapter implements AgentRuntime {
           sessionId: task.sessionId,
           agentId: this.agentId,
           timestamp: now(),
+          deltaText: ev.text,
           metadata: { backendEvent: ev.type, raw: ev.raw },
         });
       },

@@ -329,6 +329,29 @@ export class MemoryManager {
         duration_ms INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS tool_effects (
+        execution_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        task_id TEXT,
+        tool_name TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        side_effect_class TEXT NOT NULL,
+        status TEXT NOT NULL,
+        output_summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS active_runs (
+        task_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -1024,7 +1047,7 @@ export class MemoryManager {
       id: `test_${crypto.randomUUID().slice(0, 12)}`,
       sessionId: params.sessionId,
       taskId: params.taskId,
-      command: params.command,
+      command: this.redact(params.command),
       passed: params.passed,
       exitCode: params.exitCode,
       output: this.redact(params.output.slice(0, 4000)),
@@ -1205,13 +1228,133 @@ export class MemoryManager {
         plan.id,
         plan.sessionId,
         plan.title,
-        JSON.stringify(plan.steps),
+        this.redact(JSON.stringify(plan.steps)),
         plan.status,
         plan.createdAt,
         plan.updatedAt,
       );
 
     return plan;
+  }
+
+  public recordToolEffect(params: {
+    executionId: string;
+    requestId: string;
+    sessionId: string;
+    taskId?: string;
+    toolName: string;
+    args: unknown;
+    sideEffectClass: 'read' | 'write' | 'external';
+    status: 'started' | 'completed' | 'failed';
+    outputSummary?: string;
+  }): void {
+    const argsHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(params.args ?? {}))
+      .digest('hex')
+      .slice(0, 24);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO tool_effects (
+          execution_id, request_id, session_id, task_id, tool_name, args_hash,
+          side_effect_class, status, output_summary, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.executionId,
+        params.requestId,
+        params.sessionId,
+        params.taskId ?? null,
+        params.toolName,
+        argsHash,
+        params.sideEffectClass,
+        params.status,
+        this.redact((params.outputSummary ?? '').slice(0, 2000)),
+        new Date().toISOString(),
+      );
+  }
+
+  public getToolEffectsForRequest(requestId: string): Array<{
+    executionId: string;
+    toolName: string;
+    argsHash: string;
+    sideEffectClass: 'read' | 'write' | 'external';
+    status: 'started' | 'completed' | 'failed';
+    outputSummary: string;
+  }> {
+    const rows = this.db
+      .prepare(`SELECT * FROM tool_effects WHERE request_id = ? ORDER BY created_at ASC`)
+      .all(requestId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      executionId: String(r.execution_id),
+      toolName: String(r.tool_name),
+      argsHash: String(r.args_hash),
+      sideEffectClass: String(r.side_effect_class) as 'read' | 'write' | 'external',
+      status: String(r.status) as 'started' | 'completed' | 'failed',
+      outputSummary: String(r.output_summary),
+    }));
+  }
+
+  public registerActiveRun(taskId: string, sessionId: string, agentId: string, pid = process.pid): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO active_runs (task_id, session_id, pid, agent_id, status, started_at, updated_at)
+         VALUES (?, ?, ?, ?, 'running', ?, ?)`,
+      )
+      .run(taskId, sessionId, pid, agentId, now, now);
+  }
+
+  public updateActiveRunStatus(taskId: string, status: 'running' | 'completed' | 'cancelled' | 'failed'): void {
+    this.db
+      .prepare(`UPDATE active_runs SET status = ?, updated_at = ? WHERE task_id = ?`)
+      .run(status, new Date().toISOString(), taskId);
+  }
+
+  public getActiveRun(taskId: string): { taskId: string; pid: number; agentId: string; status: string } | undefined {
+    const r = this.db.prepare(`SELECT * FROM active_runs WHERE task_id = ?`).get(taskId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return undefined;
+    return {
+      taskId: String(r.task_id),
+      pid: Number(r.pid),
+      agentId: String(r.agent_id),
+      status: String(r.status),
+    };
+  }
+
+  private isSafeCheckpointPath(filePath: string): { safe: boolean; abs: string; rel: string } {
+    const abs = path.resolve(this.workspaceDir, filePath);
+    const rel = path.relative(this.workspaceDir, abs).replace(/\\/g, '/');
+    if (
+      !rel ||
+      rel === '..' ||
+      rel.startsWith('../') ||
+      path.isAbsolute(rel) ||
+      !(abs === this.workspaceDir || abs.startsWith(this.workspaceDir + path.sep))
+    ) {
+      return { safe: false, abs, rel };
+    }
+    if (
+      /(?:^|\/)\.env(?:\.(?!example$|sample$|template$)[a-z0-9_.-]+)?$/i.test(rel) ||
+      /(?:^|\/)\.shellgpt\/(?:secrets\.enc|\.local-key)$/i.test(rel) ||
+      /(?:^|\/)\.git\/config$/i.test(rel) ||
+      /(?:^|\/)id_(?:rsa|ed25519)(?:\.pub)?$/i.test(rel)
+    ) {
+      return { safe: false, abs, rel };
+    }
+    let cur = this.workspaceDir;
+    for (const part of rel.split('/').filter(Boolean)) {
+      cur = path.join(cur, part);
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) return { safe: false, abs, rel };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') break;
+        return { safe: false, abs, rel };
+      }
+    }
+    return { safe: true, abs, rel };
   }
 
   public createCheckpoint(
@@ -1222,19 +1365,27 @@ export class MemoryManager {
   ): CheckpointSnapshot {
     const filesSnapshot: Record<string, string | null> = {};
     for (const filePath of filePaths) {
-      const abs = path.resolve(this.workspaceDir, filePath);
-      const rel = path.relative(this.workspaceDir, abs);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        filesSnapshot[rel] = fs.readFileSync(abs, 'utf8');
+      const check = this.isSafeCheckpointPath(filePath);
+      if (!check.safe) {
+        throw new Error(`Unsafe or protected path refused in checkpoint: "${filePath}"`);
+      }
+      if (fs.existsSync(check.abs) && fs.statSync(check.abs).isFile()) {
+        const fd = fs.openSync(check.abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        try {
+          filesSnapshot[check.rel] = this.redact(fs.readFileSync(fd, 'utf8'));
+        } finally {
+          fs.closeSync(fd);
+        }
       } else {
-        filesSnapshot[rel] = null;
+        filesSnapshot[check.rel] = null;
       }
     }
 
+    const safeLabel = this.redact(label);
     const cp: CheckpointSnapshot = {
       id: `chk_${crypto.randomUUID().slice(0, 12)}`,
       sessionId,
-      label,
+      label: safeLabel,
       gitHead,
       filesSnapshot,
       createdAt: new Date().toISOString(),
@@ -1250,7 +1401,7 @@ export class MemoryManager {
         cp.sessionId,
         cp.label,
         cp.gitHead ?? null,
-        JSON.stringify(cp.filesSnapshot),
+        this.redact(JSON.stringify(cp.filesSnapshot)),
         cp.createdAt,
       );
 
@@ -1288,21 +1439,56 @@ export class MemoryManager {
     const deletedFiles: string[] = [];
 
     for (const [relPath, content] of Object.entries(snapshot)) {
-      const abs = path.resolve(this.workspaceDir, relPath);
-      if (!abs.startsWith(this.workspaceDir)) continue;
+      const check = this.isSafeCheckpointPath(relPath);
+      if (!check.safe) continue;
       if (content === null) {
-        if (fs.existsSync(abs)) {
-          fs.unlinkSync(abs);
+        if (fs.existsSync(check.abs) && !fs.lstatSync(check.abs).isSymbolicLink()) {
+          fs.unlinkSync(check.abs);
           deletedFiles.push(relPath);
         }
       } else {
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, content, 'utf8');
+        fs.mkdirSync(path.dirname(check.abs), { recursive: true });
+        const fd = fs.openSync(
+          check.abs,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
+          0o644,
+        );
+        try {
+          fs.writeFileSync(fd, content, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
         restoredFiles.push(relPath);
       }
     }
 
     return { restoredFiles, deletedFiles };
+  }
+
+  public getMemoryStats(): {
+    sessions: number;
+    messages: number;
+    projectMemories: number;
+    checkpoints: number;
+    toolEffects: number;
+  } {
+    const count = (table: string) =>
+      Number((this.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c);
+    return {
+      sessions: count('sessions'),
+      messages: count('messages'),
+      projectMemories: count('project_memories'),
+      checkpoints: count('checkpoints'),
+      toolEffects: count('tool_effects'),
+    };
+  }
+
+  public purgeExpiredSessions(retentionDays: number): number {
+    const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    const res = this.db
+      .prepare(`DELETE FROM sessions WHERE workspace_dir = ? AND updated_at < ?`)
+      .run(this.workspaceDir, cutoff);
+    return Number(res.changes);
   }
 
   public saveProjectMemory(key: string, content: string, tags: string[] = []): void {

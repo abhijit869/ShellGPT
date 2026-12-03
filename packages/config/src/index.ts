@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import YAML from 'yaml';
 import { ClaudeConfigCompatibilityEngine, CompatibilityModeSchema } from '../../claude-compat/src/index.ts';
+import { RoutingStrategySchema } from '../../router/src/index.ts';
 
 export const ExecutionModeSchema = z.enum(['ask', 'plan', 'edit', 'agent', 'review', 'auto']);
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
@@ -24,30 +25,77 @@ export const ApiFormatSchema = z.enum([
   'anthropic',
   'gemini',
   'ollama',
+  'azure-openai',
   'custom',
   'unknown',
 ]);
 export type ApiFormat = z.infer<typeof ApiFormatSchema>;
 
+export const ProviderTypeSchema = z.enum([
+  'asemprotic',
+  'openai',
+  'openai-compatible',
+  'anthropic',
+  'anthropic-compatible',
+  'gemini',
+  'openrouter',
+  'azure-openai',
+  'deepseek',
+  'groq',
+  'together',
+  'fireworks',
+  'mistral',
+  'qwen',
+  'nvidia',
+  'ollama',
+  'lmstudio',
+  'vllm',
+  'llamacpp',
+  'custom',
+]);
+export type ProviderType = z.infer<typeof ProviderTypeSchema>;
+
+export const ProviderCapabilityFlagsSchema = z.object({
+  streaming: z.boolean().default(false),
+  toolCalls: z.boolean().default(false),
+  parallelTools: z.boolean().default(false),
+  structuredOutput: z.boolean().default(false),
+  images: z.boolean().default(false),
+  reasoningControls: z.boolean().default(false),
+  contextLimit: z.number().int().positive().optional(),
+  promptCaching: z.boolean().default(false),
+  usageReporting: z.boolean().default(false),
+  cancellation: z.boolean().default(true),
+});
+export type ProviderCapabilityFlags = z.infer<typeof ProviderCapabilityFlagsSchema>;
+
+export const CredentialProfileSchema = z.object({
+  id: z.string().min(1),
+  providerId: z.string().min(1),
+  label: z.string().min(1),
+  secretRef: z.string().min(1),
+  enabled: z.boolean().default(true),
+  revoked: z.boolean().default(false),
+  priority: z.number().int().default(100),
+  budgetLimitUsd: z.number().nonnegative().optional(),
+  spentUsd: z.number().nonnegative().default(0),
+  allowFailover: z.boolean().default(false),
+  lastHealthOk: z.boolean().optional(),
+  lastHealthCheckAt: z.string().optional(),
+  lastError: z.string().optional(),
+});
+export type CredentialProfile = z.infer<typeof CredentialProfileSchema>;
+
 export const ProviderProfileSchema = z.object({
   id: z.string(),
   name: z.string(),
-  type: z.enum([
-    'asemprotic',
-    'openai-compatible',
-    'anthropic-compatible',
-    'gemini',
-    'openrouter',
-    'ollama',
-    'lmstudio',
-    'vllm',
-    'llamacpp',
-    'custom',
-  ]),
+  type: ProviderTypeSchema,
   enabled: z.boolean().default(true),
   baseUrl: z.string().optional(),
   apiFormat: ApiFormatSchema.default('openai'),
   apiKeyEnv: z.string().optional(),
+  activeCredentialProfileId: z.string().optional(),
+  apiVersion: z.string().optional(), // e.g. Azure OpenAI api-version
   defaultModel: z.string().optional(),
   fastModel: z.string().optional(),
   planningModel: z.string().optional(),
@@ -61,8 +109,10 @@ export const ProviderProfileSchema = z.object({
   streaming: z.boolean().default(true),
   budgetLimitUsd: z.number().nonnegative().optional(),
   billable: z.boolean().default(true),
+  dataSharingAllowed: z.boolean().default(true),
   headers: z.record(z.string(), z.string()).optional(),
   capabilities: z.array(z.string()).default([]),
+  capabilityMatrix: ProviderCapabilityFlagsSchema.optional(),
   costPerMillion: z.number().nonnegative().optional(),
 });
 export type ProviderProfile = z.infer<typeof ProviderProfileSchema>;
@@ -77,18 +127,22 @@ export const AgentConfigEntrySchema = z.object({
 });
 
 export const ShellGPTConfigSchema = z.object({
-  configVersion: z.number().int().default(1),
-  compatibility: z.object({ mode: CompatibilityModeSchema.default('native') }).default({ mode: 'native' }),
+  configVersion: z.number().int().default(2),
+  compatibility: z
+    .object({ mode: CompatibilityModeSchema.default('native') })
+    .default({ mode: 'native' }),
   general: z
     .object({
       appName: z.string().default('ShellGPT'),
       executionMode: ExecutionModeSchema.default('auto'),
       defaultWorkspace: z.string().default('.'),
-      theme: z.enum(['dark', 'light', 'custom']).default('dark'),
+      theme: z.enum(['dark', 'light', 'custom', 'accessible']).default('dark'),
       streaming: z.boolean().default(true),
       defaultPermissionMode: PermissionModeSchema.default('ask'),
       outputStyle: z.enum(['compact', 'standard', 'verbose', 'json']).default('standard'),
       vimMode: z.boolean().default(false),
+      networkPolicy: z.enum(['allow', 'deny', 'allowlist']).default('allow'),
+      allowedNetworkHosts: z.array(z.string()).default(['127.0.0.1', 'localhost']),
     })
     .default({
       appName: 'ShellGPT',
@@ -99,19 +153,22 @@ export const ShellGPTConfigSchema = z.object({
       defaultPermissionMode: 'ask',
       outputStyle: 'standard',
       vimMode: false,
+      networkPolicy: 'allow',
+      allowedNetworkHosts: ['127.0.0.1', 'localhost'],
     }),
   routing: z
     .object({
       explicitAgent: z
-        .enum(['auto', 'antigravity', 'codex', 'custom', 'local', 'claude'])
+        .enum(['auto', 'antigravity', 'codex', 'hermes', 'custom', 'local', 'claude'])
         .default('auto'),
       activeProviderId: z.string().optional(),
       activeModel: z.string().optional(),
-      modelStrategy: z.enum(['priority', 'cost', 'latency']).default('priority'),
+      modelStrategy: RoutingStrategySchema.default('priority'),
       maxCostPerMillion: z.number().nonnegative().optional(),
       preferCustomApiWhenHealthy: z.boolean().default(true),
       preferAntigravityWhenNoApi: z.boolean().default(true),
       fallbackToCodex: z.boolean().default(true),
+      fallbackToHermes: z.boolean().default(true),
       allowManualPinning: z.boolean().default(true),
       allowLocalModelRecovery: z.boolean().default(true),
       enableAutomaticFallback: z.boolean().default(true),
@@ -127,6 +184,14 @@ export const ShellGPTConfigSchema = z.object({
           'anthropic',
           'gemini',
           'openrouter',
+          'azure-openai',
+          'deepseek',
+          'groq',
+          'together',
+          'fireworks',
+          'mistral',
+          'qwen',
+          'nvidia',
           'ollama',
           'lmstudio',
           'vllm',
@@ -139,6 +204,7 @@ export const ShellGPTConfigSchema = z.object({
       preferCustomApiWhenHealthy: true,
       preferAntigravityWhenNoApi: true,
       fallbackToCodex: true,
+      fallbackToHermes: true,
       allowManualPinning: true,
       allowLocalModelRecovery: true,
       enableAutomaticFallback: true,
@@ -152,6 +218,14 @@ export const ShellGPTConfigSchema = z.object({
         'anthropic',
         'gemini',
         'openrouter',
+        'azure-openai',
+        'deepseek',
+        'groq',
+        'together',
+        'fireworks',
+        'mistral',
+        'qwen',
+        'nvidia',
         'ollama',
         'lmstudio',
         'vllm',
@@ -165,7 +239,6 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: true,
         subagentCapable: true,
         binaryPath: 'agy',
-        defaultModel: 'gemini-3.8-flash-low',
         timeoutMs: 180000,
       }),
       codex: AgentConfigEntrySchema.default({
@@ -173,7 +246,13 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: true,
         subagentCapable: true,
         binaryPath: 'codex',
-        defaultModel: 'gpt-6-astra',
+        timeoutMs: 180000,
+      }),
+      hermes: AgentConfigEntrySchema.default({
+        enabled: true,
+        primaryCapable: true,
+        subagentCapable: true,
+        binaryPath: 'hermes',
         timeoutMs: 180000,
       }),
       customLlm: z
@@ -190,7 +269,6 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: false,
         subagentCapable: true,
         binaryPath: 'claude',
-        defaultModel: 'claude-sonnet-5-5',
         timeoutMs: 180000,
       }),
     })
@@ -200,7 +278,6 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: true,
         subagentCapable: true,
         binaryPath: 'agy',
-        defaultModel: 'gemini-3.8-flash-low',
         timeoutMs: 180000,
       },
       codex: {
@@ -208,7 +285,13 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: true,
         subagentCapable: true,
         binaryPath: 'codex',
-        defaultModel: 'gpt-6-astra',
+        timeoutMs: 180000,
+      },
+      hermes: {
+        enabled: true,
+        primaryCapable: true,
+        subagentCapable: true,
+        binaryPath: 'hermes',
         timeoutMs: 180000,
       },
       customLlm: {
@@ -220,7 +303,6 @@ export const ShellGPTConfigSchema = z.object({
         primaryCapable: false,
         subagentCapable: true,
         binaryPath: 'claude',
-        defaultModel: 'claude-sonnet-5-5',
         timeoutMs: 180000,
       },
     }),
@@ -233,6 +315,7 @@ export const ShellGPTConfigSchema = z.object({
       conflictDetection: z.boolean().default(true),
       requireApprovalForDestructiveActions: z.boolean().default(true),
       taskTimeoutMs: z.number().int().positive().default(180000),
+      maxDelegationDepth: z.number().int().min(1).max(8).default(3),
     })
     .default({
       maxParallelWorkers: 3,
@@ -242,6 +325,7 @@ export const ShellGPTConfigSchema = z.object({
       conflictDetection: true,
       requireApprovalForDestructiveActions: true,
       taskTimeoutMs: 180000,
+      maxDelegationDepth: 3,
     }),
   mcp: z
     .object({
@@ -249,12 +333,14 @@ export const ShellGPTConfigSchema = z.object({
       reaEnabled: z.boolean().default(true),
       discovery: z.boolean().default(true),
       toolPermissionChecks: z.boolean().default(true),
+      trustedServers: z.record(z.string(), z.object({ sha256: z.string(), approvedAt: z.string() })).default({}),
     })
     .default({
       enabled: true,
       reaEnabled: true,
       discovery: true,
       toolPermissionChecks: true,
+      trustedServers: {},
     }),
   memory: z
     .object({
@@ -276,8 +362,27 @@ export const ShellGPTConfigSchema = z.object({
       retentionDays: 90,
     }),
   providers: z.record(z.string(), ProviderProfileSchema).default({}),
+  credentialProfiles: z.record(z.string(), CredentialProfileSchema).default({}),
   roleAssignments: z.record(z.string(), z.string()).default({}),
-  plugins: z.record(z.string(), z.object({ enabled: z.boolean() })).default({}),
+  plugins: z
+    .record(
+      z.string(),
+      z.object({
+        enabled: z.boolean(),
+        sha256: z.string().optional(),
+        approvedAt: z.string().optional(),
+      }),
+    )
+    .default({}),
+  trustedHooks: z
+    .record(
+      z.string(),
+      z.object({
+        sha256: z.string(),
+        approvedAt: z.string(),
+      }),
+    )
+    .default({}),
 });
 
 export type ShellGPTConfig = z.infer<typeof ShellGPTConfigSchema>;
@@ -321,6 +426,7 @@ export function resolveAsemproticConfig(
     rawFormat === 'anthropic' ||
     rawFormat === 'gemini' ||
     rawFormat === 'ollama' ||
+    rawFormat === 'azure-openai' ||
     rawFormat === 'custom'
   ) {
     apiFormat = rawFormat;
@@ -363,33 +469,76 @@ export function resolveAsemproticConfig(
 }
 
 /**
+ * Redacts header secrets and sensitive config values before terminal/JSON display.
+ */
+export function redactConfigForDisplay(cfg: ShellGPTConfig): Record<string, unknown> {
+  const clone = JSON.parse(JSON.stringify(cfg)) as ShellGPTConfig;
+  for (const profile of Object.values(clone.providers)) {
+    if (profile.headers) {
+      const redactedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(profile.headers)) {
+        if (/auth|key|token|secret|cookie|password/i.test(k) || v.length >= 12) {
+          redactedHeaders[k] = '[REDACTED]';
+        } else {
+          redactedHeaders[k] = v;
+        }
+      }
+      profile.headers = redactedHeaders;
+    }
+  }
+  return clone as unknown as Record<string, unknown>;
+}
+
+/**
  * Secure SecretStore using OS credential helpers where available, with AES-256-GCM local vault fallback.
- * Never logs or exposes raw secrets in session databases.
+ * Never logs, shares across users via /tmp, or exposes raw secrets in session databases.
  */
 export class SecretStore {
+  private readonly workspaceDir: string;
   private readonly vaultPath: string;
   private readonly keyPath: string;
+  private readonly localKeyPath: string;
   private readonly knownSecretValues = new Set<string>();
+  private readonly trackedEnvKeys = new Set<string>([
+    'ASEMPROTIC_API_KEY',
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'GEMINI_API_KEY',
+    'OPENROUTER_API_KEY',
+    'AZURE_OPENAI_API_KEY',
+    'DEEPSEEK_API_KEY',
+    'GROQ_API_KEY',
+    'TOGETHER_API_KEY',
+    'FIREWORKS_API_KEY',
+    'MISTRAL_API_KEY',
+    'QWEN_API_KEY',
+    'NVIDIA_API_KEY',
+    'SHELLGPT_API_KEY',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+  ]);
+  private ephemeralKey?: Buffer;
 
   constructor(workspaceDir: string = process.cwd()) {
-    const shellgptDir = path.join(workspaceDir, '.shellgpt');
+    this.workspaceDir = path.resolve(workspaceDir);
+    const shellgptDir = path.join(this.workspaceDir, '.shellgpt');
     fs.mkdirSync(shellgptDir, { recursive: true });
     this.vaultPath = path.join(shellgptDir, 'secrets.enc');
     this.keyPath = path.join(os.homedir(), '.shellgpt-master.key');
+    this.localKeyPath = path.join(shellgptDir, '.local-key');
     this.collectEnvSecrets();
   }
 
+  public registerEnvKey(envKeyName: string): void {
+    if (!envKeyName) return;
+    this.trackedEnvKeys.add(envKeyName);
+    const val = process.env[envKeyName];
+    if (val && val.length >= 6 && val !== 'replace-with-a-random-local-key') {
+      this.knownSecretValues.add(val);
+    }
+  }
+
   private collectEnvSecrets(): void {
-    const secretEnvKeys = [
-      'ASEMPROTIC_API_KEY',
-      'OPENAI_API_KEY',
-      'ANTHROPIC_API_KEY',
-      'GEMINI_API_KEY',
-      'OPENROUTER_API_KEY',
-      'SHELLGPT_API_KEY',
-      'CLAUDE_CODE_OAUTH_TOKEN',
-    ];
-    for (const k of secretEnvKeys) {
+    for (const k of this.trackedEnvKeys) {
       const val = process.env[k];
       if (val && val.length >= 6 && val !== 'replace-with-a-random-local-key') {
         this.knownSecretValues.add(val);
@@ -398,28 +547,46 @@ export class SecretStore {
   }
 
   private getOrCreateMasterKey(): Buffer {
+    if (process.env.SHELLGPT_MASTER_KEY && /^[0-9a-f]{64}$/i.test(process.env.SHELLGPT_MASTER_KEY.trim())) {
+      return Buffer.from(process.env.SHELLGPT_MASTER_KEY.trim(), 'hex');
+    }
+
+    // Prefer user-home private key (non-symlink)
     try {
       if (fs.existsSync(this.keyPath)) {
+        if (fs.lstatSync(this.keyPath).isSymbolicLink()) {
+          throw new Error('Refusing symlinked master key path.');
+        }
         return Buffer.from(fs.readFileSync(this.keyPath, 'utf8').trim(), 'hex');
       }
       const key = crypto.randomBytes(32);
-      fs.writeFileSync(this.keyPath, key.toString('hex'), { mode: 0o600 });
+      fs.writeFileSync(this.keyPath, key.toString('hex'), { mode: 0o600, flag: 'wx' });
       return key;
     } catch {
-      // Fallback key derived from machine uid/homedir if homedir is read-only in sandbox
-      const fallbackPath = path.join(os.tmpdir(), '.shellgpt-sandbox.key');
-      if (fs.existsSync(fallbackPath)) {
-        return Buffer.from(fs.readFileSync(fallbackPath, 'utf8').trim(), 'hex');
+      // Fallback to workspace-private key (never a predictable world-readable /tmp path)
+      try {
+        if (fs.existsSync(this.localKeyPath)) {
+          if (fs.lstatSync(this.localKeyPath).isSymbolicLink()) {
+            throw new Error('Refusing symlinked local key.');
+          }
+          return Buffer.from(fs.readFileSync(this.localKeyPath, 'utf8').trim(), 'hex');
+        }
+        const key = crypto.randomBytes(32);
+        fs.writeFileSync(this.localKeyPath, key.toString('hex'), { mode: 0o600, flag: 'wx' });
+        return key;
+      } catch {
+        if (!this.ephemeralKey) {
+          this.ephemeralKey = crypto.randomBytes(32);
+        }
+        return this.ephemeralKey;
       }
-      const key = crypto.randomBytes(32);
-      fs.writeFileSync(fallbackPath, key.toString('hex'), { mode: 0o600 });
-      return key;
     }
   }
 
   private readVault(): Record<string, string> {
     if (!fs.existsSync(this.vaultPath)) return {};
     try {
+      if (fs.lstatSync(this.vaultPath).isSymbolicLink()) return {};
       const payload = JSON.parse(fs.readFileSync(this.vaultPath, 'utf8'));
       const key = this.getOrCreateMasterKey();
       const iv = Buffer.from(payload.iv, 'hex');
@@ -427,9 +594,7 @@ export class SecretStore {
       const encrypted = Buffer.from(payload.data, 'hex');
       const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
       decipher.setAuthTag(tag);
-      const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString(
-        'utf8',
-      );
+      const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
       const parsed = JSON.parse(decrypted) as Record<string, string>;
       for (const v of Object.values(parsed)) {
         if (v && v.length >= 6) this.knownSecretValues.add(v);
@@ -463,7 +628,7 @@ export class SecretStore {
     if (value && value.length >= 6) {
       this.knownSecretValues.add(value);
     }
-    // Attempt OS keyring if available on macOS/Linux
+    this.trackedEnvKeys.add(name);
     if (process.platform === 'darwin') {
       try {
         execFileSync(
@@ -481,13 +646,26 @@ export class SecretStore {
   }
 
   public getSecret(name: string): string | undefined {
+    this.trackedEnvKeys.add(name);
+    const vault = this.readVault();
+    if (vault[name]) {
+      return vault[name];
+    }
     if (process.env[name]) {
       const val = process.env[name]!;
       if (val.length >= 6) this.knownSecretValues.add(val);
       return val;
     }
+    return undefined;
+  }
+
+  public listSecretKeys(): string[] {
     const vault = this.readVault();
-    return vault[name];
+    const keys = new Set<string>(Object.keys(vault));
+    for (const k of this.trackedEnvKeys) {
+      if (process.env[k]) keys.add(k);
+    }
+    return Array.from(keys).sort();
   }
 
   public deleteSecret(name: string): boolean {
@@ -507,12 +685,18 @@ export class SecretStore {
 
 export class ConfigManager {
   private readonly workspaceDir: string;
+  private readonly homeDir: string;
   private readonly configPath: string;
   private config: ShellGPTConfig;
   public readonly secrets: SecretStore;
 
-  constructor(workspaceDir: string = process.cwd(), customConfigPath?: string) {
+  constructor(
+    workspaceDir: string = process.cwd(),
+    customConfigPath?: string,
+    homeDir: string = os.homedir(),
+  ) {
     this.workspaceDir = path.resolve(workspaceDir);
+    this.homeDir = path.resolve(homeDir);
     this.configPath =
       customConfigPath || path.join(this.workspaceDir, '.shellgpt', 'config.yaml');
     this.secrets = new SecretStore(this.workspaceDir);
@@ -527,25 +711,87 @@ export class ConfigManager {
     return this.workspaceDir;
   }
 
-  public load(): ShellGPTConfig {
-    let raw: Record<string, unknown> = {};
-    if (fs.existsSync(this.configPath)) {
-      const content = fs.readFileSync(this.configPath, 'utf8');
-      raw = (YAML.parse(content) as Record<string, unknown>) || {};
+  public getGlobalConfigDir(): string {
+    return path.join(this.homeDir, '.shellgpt');
+  }
+
+  public getProjectConfigDir(): string {
+    return path.join(this.workspaceDir, '.shellgpt');
+  }
+
+  public ensureProjectScaffold(): string[] {
+    const root = this.getProjectConfigDir();
+    const created: string[] = [];
+    for (const sub of ['rules', 'agents', 'commands', 'skills', 'workflows', 'hooks', 'plugins']) {
+      const dir = path.join(root, sub);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+        created.push(dir);
+      }
     }
-    const migrated = this.migrate(raw);
+    return created;
+  }
+
+  private readYamlIfExists(filePath: string): Record<string, unknown> {
+    if (!fs.existsSync(filePath) || fs.lstatSync(filePath).isSymbolicLink()) return {};
+    try {
+      return (YAML.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  public load(): ShellGPTConfig {
+    const globalCfgPath = path.join(this.homeDir, '.shellgpt', 'config.yaml');
+    const globalRaw = this.readYamlIfExists(globalCfgPath);
+    const globalProvidersRaw = this.readYamlIfExists(path.join(this.homeDir, '.shellgpt', 'providers.yaml'));
+    const globalRoutingRaw = this.readYamlIfExists(path.join(this.homeDir, '.shellgpt', 'routing.yaml'));
+
+    const projectRaw = this.readYamlIfExists(this.configPath);
+    const projectProvidersRaw = this.readYamlIfExists(path.join(this.workspaceDir, '.shellgpt', 'providers.yaml'));
+    const projectRoutingRaw = this.readYamlIfExists(path.join(this.workspaceDir, '.shellgpt', 'routing.yaml'));
+
+    const mergedRaw: Record<string, unknown> = {
+      ...globalRaw,
+      ...projectRaw,
+      providers: {
+        ...((globalRaw.providers as Record<string, unknown>) ?? {}),
+        ...globalProvidersRaw,
+        ...((projectRaw.providers as Record<string, unknown>) ?? {}),
+        ...projectProvidersRaw,
+      },
+      routing: {
+        ...((globalRaw.routing as Record<string, unknown>) ?? {}),
+        ...globalRoutingRaw,
+        ...((projectRaw.routing as Record<string, unknown>) ?? {}),
+        ...projectRoutingRaw,
+      },
+    };
+
+    const migrated = this.migrate(mergedRaw);
     const parsed = ShellGPTConfigSchema.parse(migrated);
-    const compatibleModel = new ClaudeConfigCompatibilityEngine(this.workspaceDir).activeModel(parsed.compatibility.mode, migrated);
-    if (!parsed.routing.activeModel && compatibleModel) parsed.routing.activeModel = compatibleModel;
+    const compatEngine = new ClaudeConfigCompatibilityEngine(this.workspaceDir, this.homeDir);
+    const compatibleModel = compatEngine.activeModel(parsed.compatibility.mode, migrated);
+    if (!parsed.routing.activeModel && compatibleModel) {
+      parsed.routing.activeModel = compatibleModel;
+    }
+
     this.applyDefaultProviders(parsed);
+    for (const profile of Object.values(parsed.providers)) {
+      if (profile.apiKeyEnv) this.secrets.registerEnvKey(profile.apiKeyEnv);
+    }
+    for (const cred of Object.values(parsed.credentialProfiles)) {
+      this.secrets.registerEnvKey(cred.secretRef);
+    }
+
     this.config = parsed;
     return this.config;
   }
 
   private migrate(raw: Record<string, unknown>): Record<string, unknown> {
     const copy = { ...raw };
-    if (!copy.configVersion) {
-      copy.configVersion = 1;
+    if (!copy.configVersion || Number(copy.configVersion) < 2) {
+      copy.configVersion = 2;
     }
     return copy;
   }
@@ -567,24 +813,26 @@ export class ConfigManager {
       openai: ProviderProfileSchema.parse({
         id: 'openai',
         name: 'OpenAI API',
-        type: 'openai-compatible',
+        type: 'openai',
         enabled: true,
         baseUrl: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
         apiFormat: 'openai',
         apiKeyEnv: 'OPENAI_API_KEY',
-        defaultModel: process.env.OPENAI_MODEL || 'gpt-4.1',
+        defaultModel: process.env.OPENAI_MODEL,
         billable: true,
+        capabilities: ['streaming', 'tools', 'parallel-tools', 'structured-output', 'images', 'usage'],
       }),
       anthropic: ProviderProfileSchema.parse({
         id: 'anthropic',
         name: 'Anthropic Messages API',
-        type: 'anthropic-compatible',
+        type: 'anthropic',
         enabled: true,
         baseUrl: process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com',
         apiFormat: 'anthropic',
         apiKeyEnv: 'ANTHROPIC_API_KEY',
-        defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+        defaultModel: process.env.ANTHROPIC_MODEL,
         billable: true,
+        capabilities: ['streaming', 'tools', 'images', 'prompt-caching', 'usage'],
       }),
       gemini: ProviderProfileSchema.parse({
         id: 'gemini',
@@ -596,8 +844,9 @@ export class ConfigManager {
           'https://generativelanguage.googleapis.com/v1beta',
         apiFormat: 'gemini',
         apiKeyEnv: 'GEMINI_API_KEY',
-        defaultModel: process.env.GEMINI_MODEL || 'gemini-2.5-pro',
+        defaultModel: process.env.GEMINI_MODEL,
         billable: true,
+        capabilities: ['streaming', 'tools', 'structured-output', 'images', 'usage'],
       }),
       openrouter: ProviderProfileSchema.parse({
         id: 'openrouter',
@@ -607,8 +856,106 @@ export class ConfigManager {
         baseUrl: 'https://openrouter.ai/api/v1',
         apiFormat: 'openai',
         apiKeyEnv: 'OPENROUTER_API_KEY',
-        defaultModel: 'anthropic/claude-3.7-sonnet',
+        defaultModel: process.env.OPENROUTER_MODEL,
         billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      'azure-openai': ProviderProfileSchema.parse({
+        id: 'azure-openai',
+        name: 'Azure OpenAI',
+        type: 'azure-openai',
+        enabled: true,
+        baseUrl: process.env.AZURE_OPENAI_ENDPOINT,
+        apiFormat: 'azure-openai',
+        apiVersion: process.env.AZURE_OPENAI_API_VERSION || '2024-10-21',
+        apiKeyEnv: 'AZURE_OPENAI_API_KEY',
+        defaultModel: process.env.AZURE_OPENAI_DEPLOYMENT,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'structured-output', 'usage'],
+      }),
+      deepseek: ProviderProfileSchema.parse({
+        id: 'deepseek',
+        name: 'DeepSeek API',
+        type: 'deepseek',
+        enabled: true,
+        baseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'DEEPSEEK_API_KEY',
+        defaultModel: process.env.DEEPSEEK_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'reasoning', 'usage'],
+      }),
+      groq: ProviderProfileSchema.parse({
+        id: 'groq',
+        name: 'Groq API',
+        type: 'groq',
+        enabled: true,
+        baseUrl: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'GROQ_API_KEY',
+        defaultModel: process.env.GROQ_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      together: ProviderProfileSchema.parse({
+        id: 'together',
+        name: 'Together AI',
+        type: 'together',
+        enabled: true,
+        baseUrl: process.env.TOGETHER_BASE_URL || 'https://api.together.xyz/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'TOGETHER_API_KEY',
+        defaultModel: process.env.TOGETHER_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      fireworks: ProviderProfileSchema.parse({
+        id: 'fireworks',
+        name: 'Fireworks AI',
+        type: 'fireworks',
+        enabled: true,
+        baseUrl: process.env.FIREWORKS_BASE_URL || 'https://api.fireworks.ai/inference/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'FIREWORKS_API_KEY',
+        defaultModel: process.env.FIREWORKS_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      mistral: ProviderProfileSchema.parse({
+        id: 'mistral',
+        name: 'Mistral AI',
+        type: 'mistral',
+        enabled: true,
+        baseUrl: process.env.MISTRAL_BASE_URL || 'https://api.mistral.ai/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'MISTRAL_API_KEY',
+        defaultModel: process.env.MISTRAL_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      qwen: ProviderProfileSchema.parse({
+        id: 'qwen',
+        name: 'Qwen DashScope Compatible API',
+        type: 'qwen',
+        enabled: true,
+        baseUrl: process.env.QWEN_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'QWEN_API_KEY',
+        defaultModel: process.env.QWEN_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
+      }),
+      nvidia: ProviderProfileSchema.parse({
+        id: 'nvidia',
+        name: 'NVIDIA NIM API',
+        type: 'nvidia',
+        enabled: true,
+        baseUrl: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1',
+        apiFormat: 'openai',
+        apiKeyEnv: 'NVIDIA_API_KEY',
+        defaultModel: process.env.NVIDIA_MODEL,
+        billable: true,
+        capabilities: ['streaming', 'tools', 'usage'],
       }),
       ollama: ProviderProfileSchema.parse({
         id: 'ollama',
@@ -617,8 +964,9 @@ export class ConfigManager {
         enabled: true,
         baseUrl: process.env.OLLAMA_HOST || 'http://127.0.0.1:11434',
         apiFormat: 'ollama',
-        defaultModel: process.env.OLLAMA_MODEL || 'qwen2.5-coder:7b',
+        defaultModel: process.env.OLLAMA_MODEL,
         billable: false,
+        capabilities: ['streaming', 'tools'],
       }),
       lmstudio: ProviderProfileSchema.parse({
         id: 'lmstudio',
@@ -627,8 +975,9 @@ export class ConfigManager {
         enabled: true,
         baseUrl: process.env.LMSTUDIO_BASE_URL || 'http://127.0.0.1:1234/v1',
         apiFormat: 'openai',
-        defaultModel: 'local-model',
+        defaultModel: process.env.LMSTUDIO_MODEL,
         billable: false,
+        capabilities: ['streaming', 'tools'],
       }),
       llamacpp: ProviderProfileSchema.parse({
         id: 'llamacpp',
@@ -637,8 +986,9 @@ export class ConfigManager {
         enabled: true,
         baseUrl: process.env.LLAMACPP_BASE_URL || 'http://127.0.0.1:8080/v1',
         apiFormat: 'openai',
-        defaultModel: 'local-gguf',
+        defaultModel: process.env.LLAMACPP_MODEL,
         billable: false,
+        capabilities: ['streaming'],
       }),
       vllm: ProviderProfileSchema.parse({
         id: 'vllm',
@@ -647,8 +997,9 @@ export class ConfigManager {
         enabled: true,
         baseUrl: process.env.VLLM_BASE_URL || 'http://127.0.0.1:8000/v1',
         apiFormat: 'openai',
-        defaultModel: 'default',
+        defaultModel: process.env.VLLM_MODEL,
         billable: false,
+        capabilities: ['streaming', 'tools'],
       }),
     };
 
@@ -661,6 +1012,28 @@ export class ConfigManager {
 
   public get(): ShellGPTConfig {
     return this.config;
+  }
+
+  public getEffectiveRedacted(): Record<string, unknown> {
+    return redactConfigForDisplay(this.config);
+  }
+
+  public addCredentialProfile(profile: CredentialProfile): void {
+    const valid = CredentialProfileSchema.parse(profile);
+    this.secrets.registerEnvKey(valid.secretRef);
+    this.update((cfg) => {
+      cfg.credentialProfiles[valid.id] = valid;
+    });
+  }
+
+  public revokeCredentialProfile(profileId: string): boolean {
+    const existing = this.config.credentialProfiles[profileId];
+    if (!existing) return false;
+    this.update((cfg) => {
+      cfg.credentialProfiles[profileId].revoked = true;
+      cfg.credentialProfiles[profileId].enabled = false;
+    });
+    return true;
   }
 
   public update(updater: (cfg: ShellGPTConfig) => void): ShellGPTConfig {

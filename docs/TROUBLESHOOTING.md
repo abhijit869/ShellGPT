@@ -1,24 +1,48 @@
-# ShellGPT Installation, Configuration & Troubleshooting Guide
+# ShellGPT Installation, Cross-Platform Setup & Troubleshooting Guide
 
-## 1. Installation
+## 1. Installation & Cross-Platform Usage
+
+ShellGPT V4 runs on **Node.js >= 22.0.0** (using built-in `node:sqlite` and native TypeScript type stripping) and **Python 3.10+** (for legacy bridges and optional sidecars).
+
+### Linux / macOS / WSL
 
 ```bash
-# Verify Node.js (v22.23+ or v24+ recommended) and Python 3.10+
 node -v
 python3 --version
 
-# Install the `shellgpt` executable into ~/.local/bin/shellgpt
-bash scripts/install.sh
-
-# Run build & system diagnostics
+# Install dependencies and verify strict TypeScript + packages
+npm install
 npm run build
+
+# Symlink `shellgpt` into ~/.local/bin (or add ./bin to PATH)
+bash scripts/install.sh
 ./bin/shellgpt doctor
 ```
 
-## 2. Configuring Execution Modes
+### Windows (PowerShell / Windows Terminal)
 
-### Mode A — Custom API Controller (Asemprotic / OpenAI / Anthropic / Gemini / OpenRouter)
-ShellGPT never assumes or fabricates a default endpoint for Asemprotic. To configure Asemprotic or another custom API controller:
+```powershell
+node -v
+npm install
+npm run build
+
+# Run directly via Node or link globally via npm:
+node .\apps\cli\src\index.ts doctor
+npm link
+shellgpt doctor
+```
+
+### Accessibility & Terminal Colors
+
+Set `NO_COLOR=1` in any shell to switch ShellGPT automatically to the `accessible` theme (no ANSI escape sequences). Inside the TUI, run `/theme accessible` or place custom theme JSON definitions under `~/.shellgpt/themes/<name>.json`.
+
+---
+
+## 2. Configuring Execution Modes (Modes A–E)
+
+### Mode A — Custom API Controller & Multi-Key Credential Profiles
+
+ShellGPT never assumes or fabricates a default endpoint for Asemprotic or cloud providers. Configure providers via environment variables, encrypted `SecretStore` (`shellgpt secret set`), or named multi-key credential profiles (`shellgpt profile`):
 
 ```bash
 export ASEMPROTIC_BASE_URL="https://your-asemprotic-endpoint.example.com/v1"
@@ -29,38 +53,75 @@ export ASEMPROTIC_API_FORMAT="openai" # openai | anthropic | gemini | custom
 ./bin/shellgpt provider test asemprotic
 ```
 
-Or register a custom provider via CLI:
+Register named credential profiles with per-profile priorities and spend limits:
+
 ```bash
-./bin/shellgpt provider add my-gateway https://api.example.com/v1 openai gpt-4.1
-./bin/shellgpt provider use my-gateway
+./bin/shellgpt secret set OPENAI_WORK_KEY "sk-..."
+./bin/shellgpt profile add openai-work openai OPENAI_WORK_KEY 10 25.00
+./bin/shellgpt profile use openai-work
+./bin/shellgpt profile list
+./bin/shellgpt route explain
 ```
 
 ### Mode B — Google Antigravity Primary Brain
-When no primary API key is set, ShellGPT automatically selects Google Antigravity (`agy` v1.5.14) if installed and authenticated:
+
+When no primary API key is set, ShellGPT selects authenticated Google Antigravity (`agy`) if available:
+
 ```bash
 agy models
-./bin/shellgpt agent use antigravity
+./bin/shellgpt brain antigravity
 ```
-*Note on container sandboxes*: If `~/.gemini/antigravity-cli` is mounted read-only inside an isolated sandbox, `AntigravityAdapter` automatically creates a writable fallback home in `/tmp/shellgpt-agy-home` so CLI commands do not crash, and advises running in your host terminal for full account session access.
+
+- **Sandbox behavior**: When `~/.gemini/antigravity-cli` is read-only inside an isolated container, `AntigravityAdapter` allocates a private temporary directory with `fs.mkdtempSync` instead of failing on writes, and reports `authenticated: false` (`BLOCKED`) in `shellgpt doctor` until executed in an authenticated host terminal.
 
 ### Mode C — OpenAI Codex Primary Brain
-To pin OpenAI Codex as the primary coding brain (with Antigravity available as a delegated subagent):
+
 ```bash
 codex login
-./bin/shellgpt agent use codex
+./bin/shellgpt brain codex
 ```
-*Note on container sandboxes*: If `/home/codespace/.local/bin/codex` is a symlink into `/home/codespace/.codex/...` which is unmounted in a restricted sandbox, `shellgpt doctor` detects the symlink via `lstat` and reports the exact symlink target honestly.
+
+- **Container symlink detection**: If `~/.local/bin/codex` points to an unmounted host directory, `CodexAdapter` checks both `lstatSync` and `existsSync` and reports `installed: false` (`BLOCKED`) with the unresolved symlink target in `shellgpt doctor`.
 
 ### Mode D — Local Model Recovery
-If no cloud API or authenticated CLI agent is available, start a local server (Ollama on `:11434`, LM Studio on `:1234`, llama.cpp on `:8080`, or vLLM on `:8000`):
+
+Start Ollama (`http://127.0.0.1:11434`), LM Studio (`http://127.0.0.1:1234/v1`), llama.cpp (`http://127.0.0.1:8080/v1`), or vLLM (`http://127.0.0.1:8000/v1`):
+
 ```bash
 export OLLAMA_HOST="http://127.0.0.1:11434"
-./bin/shellgpt agent use local
+./bin/shellgpt brain local
 ```
 
-## 3. REA Reverse-Engineering MCP Troubleshooting
+### Mode E — Hermes Agent ACP Integration & Compatibility Import
 
-Verify REA (`rea-agents` v6.10.1) health and discovered tools:
+Connect Hermes Agent over stdio JSON-RPC ACP (`hermes acp`, configurable via `HERMES_BIN`) or safely import `~/.hermes/` settings/skills/instructions without copying `.env` secrets:
+
+```bash
+./bin/shellgpt hermes
+./bin/shellgpt import hermes --dry-run
+./bin/shellgpt brain hermes
+```
+
+---
+
+## 3. Claude Compatibility & Native Configuration
+
+ShellGPT reads native workspace/global configurations from `.shellgpt/` and `~/.shellgpt/`, plus optional `providers.yaml` and `routing.yaml`. Use the compatibility engine without altering upstream Claude files:
+
+```bash
+./bin/shellgpt compat scan
+./bin/shellgpt compat validate
+./bin/shellgpt compat diff
+./bin/shellgpt import claude --dry-run --project
+./bin/shellgpt config explain model
+```
+
+`shellgpt init` initializes `.shellgpt/config.yaml`, `instructions.md`, and the project extension directories (`rules/`, `agents/`, `commands/`, `skills/`, `workflows/`, `hooks/`, `plugins/`).
+
+---
+
+## 4. REA Reverse-Engineering MCP Troubleshooting
+
 ```bash
 ./bin/shellgpt rea status
 ./bin/shellgpt rea doctor
@@ -68,4 +129,15 @@ Verify REA (`rea-agents` v6.10.1) health and discovered tools:
 ./bin/shellgpt rea tools
 ./bin/shellgpt rea analyze
 ```
-If optional native analysis engines (such as Ghidra at `/opt/ghidra/ghidra_12.2_PUBLIC`, Rizin, or ADB) are not installed, `./bin/shellgpt rea engines` reports which engines are available (such as built-in JavaScript/Babel AST and Python/SQLite inspection) and how to configure optional binaries.
+
+- **Honest discovery**: Tool and engine availability is discovered dynamically at runtime. If `rea` is not installed in `PATH`, `shellgpt rea status` and `shellgpt doctor` report `installed: false` rather than fabricating tool counts.
+- **Native engines**: Optional host binaries (`ghidra`, `rizin`, `objdump`, `gdb`, `apktool`/`adb`) are probed individually via `shellgpt rea engines`.
+
+---
+
+## 5. Known Limitations
+
+- **External runtimes**: Live cloud inference (`agy`, `codex`, `claude`, `hermes`, `rea`) depends on host binaries and account authentication; sandbox containers with unmounted/read-only credential directories report `BLOCKED` or `SETUP_REQUIRED`.
+- **Database backends**: Default persistence uses built-in SQLite (`node:sqlite`); external PostgreSQL/Redis adapters only define the `ExternalStorageAdapter` interface (`Partially implemented`).
+- **Antigravity Python SDK**: [sidecar.py](file:///workspaces/ShellGPT/services/antigravity-sidecar/sidecar.py) detects when `google.antigravity` is not installed in Python and transparently routes through `agy` CLI instead.
+- **Third-party submodules**: Five uninitialized submodules in the upstream `morluto/rea` snapshot (`third_party/binwalk`, `ghidra-nativeaot`, `jadx-headless-mcp`, `unblob`, `wakaru`) await recursive license inspection before external redistribution.

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "project": "ShellGPT",
   "version": "1.0.0",
-  "generatedAt": "2026-11-23T17:40:00Z",
+  "generatedAt": "2026-12-03T09:27:00Z",
   "statusCategories": [
     "Working and verified",
     "Implemented but untested",
@@ -30,7 +30,7 @@
       "status": "Working and verified"
     },
     "claudeCode": {
-      "installed": true,
+      "installed": false,
       "version": "2.1.330",
       "binaryPath": "/home/codespace/.local/bin/claude",
       "symlinkTarget": "/home/codespace/.local/share/claude/versions/2.1.330",
@@ -39,7 +39,7 @@
       "diagnostic": "Claude Code symlink detected at /home/codespace/.local/bin/claude -> /home/codespace/.local/share/claude/versions/2.1.330, but target directory is unmounted in this sandbox container. The optional Claude adapter is disabled by default."
     },
     "openaiCodex": {
-      "installed": true,
+      "installed": false,
       "binaryPath": "/home/codespace/.local/bin/codex",
       "symlinkTarget": "/home/codespace/.codex/packages/standalone/current/bin/codex",
       "targetMountedInSandbox": false,
@@ -48,11 +48,11 @@
     },
     "googleAntigravityCli": {
       "installed": true,
-      "version": "1.5.15",
+      "version": "1.5.23",
       "binaryPath": "/home/codespace/.local/bin/agy",
       "authenticated": false,
       "status": "Blocked by external authentication or dependencies",
-      "diagnostic": "Antigravity CLI v1.5.15 is installed at /home/codespace/.local/bin/agy. In the current sandbox container, ~/.gemini/antigravity-cli is mounted read-only and no active session token is present; AntigravityAdapter automatically configures a writable fallback home in /tmp/shellgpt-agy-home. Full cloud account access requires running in the host terminal."
+      "diagnostic": "Antigravity CLI v1.5.23 is installed at /home/codespace/.local/bin/agy. In the current sandbox container, ~/.gemini/antigravity-cli is mounted read-only and unauthenticated; AntigravityAdapter automatically allocates a private temporary home via mkdtempSync. Full cloud account access requires running in the host terminal."
     },
     "googleAntigravityPythonSdk": {
       "installed": false,
@@ -61,16 +61,18 @@
       "status": "Unsupported by the installed integration",
       "diagnostic": "google.antigravity Python SDK is not installed in the current Python 3.14 environment. The supervised JSON-RPC sidecar honestly reports SDK absence and routes to the agy CLI transport."
     },
+    "hermes": {
+      "installed": false,
+      "transport": "acp-stdio",
+      "status": "Blocked by external authentication or dependencies",
+      "diagnostic": "Hermes CLI (hermes / hermes-acp) is not installed in PATH in the current container. HermesAdapter (ACP stdio) and HermesCompatibilityBridge are verified via deterministic fixtures."
+    },
     "rea": {
-      "installed": true,
-      "version": "6.10.1",
-      "binaryPath": "/usr/local/share/nvm/versions/node/v24.22.2/bin/rea",
+      "installed": false,
       "distribution": "morluto/rea (rea-agents)",
-      "observedTools": 263,
-      "observedPrompts": 6,
-      "mcpReady": true,
-      "status": "Working and verified",
-      "diagnostic": "REA v6.10.1 installed and connected via stdio MCP (263 tools, 6 prompts, catalog digest verified)."
+      "mcpReady": false,
+      "status": "Blocked by external authentication or dependencies",
+      "diagnostic": "REA executable is not installed in PATH in this container. Authorization boundaries, sanitization, and stdio MCP protocol handling are verified against deterministic fixtures."
     },
     "mcpClient": {
       "package": "@modelcontextprotocol/client",
@@ -128,7 +130,7 @@
       "features": [
         { "name": "AntigravityAdapter implementing AgentRuntime", "status": "Working and verified" },
         { "name": "stream-json Input/Output Protocol Bridge", "status": "Working and verified" },
-        { "name": "Sandbox Auto-Recovery (/tmp/shellgpt-agy-home)", "status": "Working and verified" },
+        { "name": "Private Sandbox Home Auto-Allocation (mkdtempSync) + PGID Cancel", "status": "Working and verified" },
         { "name": "Real Filesystem Change Verification via Fingerprint Diff", "status": "Working and verified" },
         { "name": "Subagent Delegation to Codex", "status": "Working and verified" },
         { "name": "Python SDK Supervised Sidecar (services/antigravity-sidecar/sidecar.py)", "status": "Working and verified" }
@@ -148,15 +150,33 @@
       ]
     },
     {
-      "name": "Universal Provider Gateway",
-      "package": "@shellgpt/providers",
+      "name": "Hermes Agent ACP & Compatibility Bridge",
+      "package": "@shellgpt/adapters-hermes, @shellgpt/hermes-bridge",
       "status": "Working and verified",
       "features": [
-        { "name": "MODE A: Custom API Controller (Asemprotic, OpenAI, Anthropic, Gemini, OpenRouter)", "status": "Working and verified" },
-        { "name": "MODE D: Local Model Recovery (Ollama, LM Studio, llama.cpp, vLLM)", "status": "Working and verified" },
-        { "name": "Asemprotic Config Resolver (Zero Assumed URLs)", "status": "Working and verified" },
-        { "name": "Guided Provider Add Wizard", "status": "Working and verified" },
-        { "name": "Tool-Calling Controller (File, Shell, Git, MCP, Delegation Tools)", "status": "Working and verified" }
+        { "name": "HermesAdapter ACP stdio JSON-RPC (initialize, session/new, session/prompt, session/cancel)", "status": "Working and verified" },
+        { "name": "Hermes Permission Request Gating via PermissionEngine", "status": "Working and verified" },
+        { "name": "HermesCompatibilityBridge Safe Dry-Run Import (.env Excluded, MCP Quarantined)", "status": "Working and verified" }
+      ]
+    },
+    {
+      "name": "Central Sandbox & MCP Server",
+      "package": "@shellgpt/sandbox, @shellgpt/mcp-server",
+      "status": "Working and verified",
+      "features": [
+        { "name": "Subprocess Sandbox (Positive Env Allowlist, PGID Process-Tree Kill, Proxy Blackhole)", "status": "Working and verified" },
+        { "name": "ShellGPTMcpServer (delegate_to_agent, tools, resources, prompts)", "status": "Working and verified" }
+      ]
+    },
+    {
+      "name": "Universal Provider Gateway & V4 Router",
+      "package": "@shellgpt/providers, @shellgpt/router",
+      "status": "Working and verified",
+      "features": [
+        { "name": "MODE A: 8-Round Tool Loop (18+ Providers, Gemini Headers, Anthropic tool_use, Azure)", "status": "Working and verified" },
+        { "name": "Multi-Key CredentialProfile Failover & Per-Profile Budgets", "status": "Working and verified" },
+        { "name": "V4 Policy Router (8 Strategies + /route explain)", "status": "Working and verified" },
+        { "name": "MODE D: Local Model Recovery (Ollama, LM Studio, llama.cpp, vLLM)", "status": "Working and verified" }
       ]
     },
     {
@@ -164,13 +184,13 @@
       "package": "@shellgpt/mcp, @shellgpt/rea",
       "status": "Working and verified",
       "features": [
-        { "name": "Native MCP Client (stdio, streamable-http, sse)", "status": "Working and verified" },
+        { "name": "Native MCP Client (stdio, streamable-http, sse) with ask-mode gating", "status": "Working and verified" },
         { "name": "Tool Discovery & Ajv Schema Validation", "status": "Working and verified" },
         { "name": "Namespaced Tool Conflict Resolution (<server>__<tool>)", "status": "Working and verified" },
-        { "name": "Live morluto/rea Integration (263 tools)", "status": "Working and verified" },
+        { "name": "morluto/rea MCP Protocol Integration & Fixture Verification", "status": "Partially implemented", "notes": "Boundary guard, sanitization, and stdio MCP fixture pass; live rea executable absent in container." },
         { "name": "shellgpt rea doctor / tools / analyze / report / engines", "status": "Working and verified" },
-        { "name": "REA Target Boundary & Authorization Guard", "status": "Working and verified" },
-        { "name": "External REA Engines (Ghidra, Rizin, ADB)", "status": "Partially implemented", "notes": "JavaScript AST & Python engines active out of the box; Ghidra/Rizin dynamically detected when installed." }
+        { "name": "REA Target Boundary & Authorization Guard (O_NOFOLLOW + realpath)", "status": "Working and verified" },
+        { "name": "External REA Engines (Ghidra, Rizin, ADB)", "status": "Partially implemented", "notes": "Engine availability depends on installed rea and native tools in PATH." }
       ]
     },
     {

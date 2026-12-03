@@ -25,13 +25,16 @@ agents:
     primaryCapable: true
     subagentCapable: true
     binaryPath: agy
-    defaultModel: gemini-3.8-flash-low
   codex:
     enabled: true
     primaryCapable: true
     subagentCapable: true
     binaryPath: codex
-    defaultModel: gpt-6-astra
+  hermes:
+    enabled: true
+    primaryCapable: true
+    subagentCapable: true
+    binaryPath: hermes
   customLlm:
     enabled: true
     controllerCapable: true
@@ -40,7 +43,6 @@ agents:
     primaryCapable: false
     subagentCapable: true
     binaryPath: claude
-    defaultModel: claude-sonnet-5-5
 
 orchestration:
   maxParallelWorkers: 3

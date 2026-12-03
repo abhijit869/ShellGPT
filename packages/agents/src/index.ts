@@ -210,34 +210,58 @@ export interface AgentRuntime {
  * Logical tool schema for `delegate_to_agent` exposed to primary brains (Phase 6).
  */
 export interface DelegateToAgentRequest {
-  target_agent: 'antigravity' | 'codex' | string;
-  task_description: string;
+  task_id?: string;
+  parent_task_id?: string;
+  target_agent: 'antigravity' | 'codex' | 'hermes' | string;
+  objective?: string;
+  task_description?: string;
+  instructions?: string;
   workspace?: string;
   allowed_paths?: string[];
   context_references?: string[];
-  permissions?: PermissionMode;
+  expected_outputs?: string[];
   expected_output?: string;
+  permissions?: PermissionMode;
+  timeout?: number;
   timeout_ms?: number;
+  verification_commands?: string[];
   verification_requirements?: string[];
+  resource_budget?: { maxTokens?: number; maxCostUsd?: number };
   role?: WorkerRoleName;
 }
 
 export const DELEGATE_TO_AGENT_TOOL_DEFINITION = {
   name: 'delegate_to_agent',
   description:
-    'Delegate a specialized coding, testing, debugging, refactoring, or architectural research task to Google Antigravity or OpenAI Codex through ShellGPT SAOE orchestration.',
+    'Delegate a specialized coding, testing, debugging, refactoring, or architectural research task to Google Antigravity, OpenAI Codex, or Hermes through ShellGPT SAOE orchestration.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
     properties: {
+      task_id: {
+        type: 'string',
+        description: 'Optional deterministic task identifier.',
+      },
+      parent_task_id: {
+        type: 'string',
+        description: 'Optional parent task identifier.',
+      },
       target_agent: {
         type: 'string',
-        enum: ['antigravity', 'codex'],
+        enum: ['antigravity', 'codex', 'hermes'],
         description: 'Target agent runtime to execute the delegated task.',
+      },
+      objective: {
+        type: 'string',
+        description: 'Clear objective for the delegated worker.',
       },
       task_description: {
         type: 'string',
-        description: 'Clear objective and requirements for the delegated worker.',
+        description: 'Legacy alias for objective.',
+      },
+      instructions: {
+        type: 'string',
+        description: 'Task-specific execution instructions.',
       },
       workspace: {
         type: 'string',
@@ -253,30 +277,52 @@ export const DELEGATE_TO_AGENT_TOOL_DEFINITION = {
         items: { type: 'string' },
         description: 'Relevant files, symbols, or architectural notes to attach.',
       },
+      expected_outputs: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Expected deliverables or verification artifacts.',
+      },
+      expected_output: {
+        type: 'string',
+        description: 'Legacy singular expected deliverable.',
+      },
       permissions: {
         type: 'string',
         enum: ['read-only', 'ask', 'workspace-write', 'trusted-automation', 'sandbox'],
         description: 'Requested permission ceiling (cannot exceed parent session permission).',
       },
-      expected_output: {
-        type: 'string',
-        description: 'Expected deliverable or verification artifact.',
-      },
-      timeout_ms: {
+      timeout: {
         type: 'number',
         description: 'Maximum execution time in milliseconds.',
       },
-      verification_requirements: {
+      timeout_ms: {
+        type: 'number',
+        description: 'Legacy alias for timeout in milliseconds.',
+      },
+      verification_commands: {
         type: 'array',
         items: { type: 'string' },
         description: 'Verification commands (tests, typecheck, build) to run after task completion.',
       },
+      verification_requirements: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Legacy alias for verification_commands.',
+      },
+      resource_budget: {
+        type: 'object',
+        properties: {
+          maxTokens: { type: 'number' },
+          maxCostUsd: { type: 'number' },
+        },
+        description: 'Optional token/cost budget cap for this delegated task.',
+      },
       role: {
         type: 'string',
-        description: 'Optional specialized worker role (e.g. Backend Engineer, Test Engineer, Architect).',
+        description: 'Optional specialized worker role (e.g. Backend Engineer, Test Engineer, Architect, Red Team Reviewer).',
       },
     },
-    required: ['target_agent', 'task_description'],
+    required: ['target_agent'],
   },
 };
 
@@ -386,8 +432,16 @@ export interface TaskExecutionOutcome {
   assigned_to: string;
   role?: WorkerRoleName;
   status: 'completed' | 'failed' | 'cancelled';
+  execution_status?: 'completed' | 'failed' | 'cancelled';
   summary: string;
   files_modified: string[];
+  files_changed?: string[];
+  artifacts?: TaskArtifact[];
+  test_results?: Array<{ command: string; passed: boolean; exitCode: number | null; output: string }>;
+  commands_executed?: string[];
+  unresolved_issues?: string[];
+  session_reference?: string;
+  verified_evidence?: string;
   validation_passed: boolean;
   validation_outputs: Array<{ command: string; exitCode: number | null; output: string }>;
   duration_ms: number;
@@ -657,9 +711,13 @@ export class InstructionBridge {
       }
     }
 
-    // Also discover .agents/rules/*.md
+    // Also discover .agents/rules/*.md (rejecting symlinked directories)
     const agentsRulesDir = path.join(this.workspaceDir, '.agents', 'rules');
-    if (fs.existsSync(agentsRulesDir) && fs.statSync(agentsRulesDir).isDirectory()) {
+    if (
+      fs.existsSync(agentsRulesDir) &&
+      !fs.lstatSync(agentsRulesDir).isSymbolicLink() &&
+      fs.statSync(agentsRulesDir).isDirectory()
+    ) {
       for (const entry of fs.readdirSync(agentsRulesDir)) {
         if (entry.endsWith('.md')) {
           candidateFiles.push({
@@ -843,6 +901,11 @@ export class ParallelTaskScheduler {
     this.onTaskSkipped = options.onTaskSkipped;
   }
 
+  private normalizeScopePath(p: string): string {
+    const norm = path.normalize(p || '.').replace(/[\\/]+$/, '');
+    return norm || '.';
+  }
+
   /**
    * Detects whether two write tasks have overlapping allowed_paths.
    */
@@ -858,10 +921,12 @@ export class ParallelTaskScheduler {
       for (let j = i + 1; j < writeTasks.length; j++) {
         const a = writeTasks[i];
         const b = writeTasks[j];
-        for (const pathA of a.allowed_paths) {
-          for (const pathB of b.allowed_paths) {
-            const normA = path.normalize(pathA);
-            const normB = path.normalize(pathB);
+        const pathsA = a.allowed_paths.length > 0 ? a.allowed_paths : ['.'];
+        const pathsB = b.allowed_paths.length > 0 ? b.allowed_paths : ['.'];
+        for (const pathA of pathsA) {
+          for (const pathB of pathsB) {
+            const normA = this.normalizeScopePath(pathA);
+            const normB = this.normalizeScopePath(pathB);
             if (
               normA === normB ||
               normA === '.' ||
@@ -883,8 +948,8 @@ export class ParallelTaskScheduler {
   }
 
   /**
-   * Executes a DAG of tasks with bounded concurrency, coordinating write locks so two writing agents
-   * never modify identical files concurrently in the same workspace.
+   * Executes a DAG of tasks with bounded concurrency, coordinating write locks and worktree patch integration
+   * so two writing agents never silently overwrite each other.
    */
   public async executeDag(
     tasks: CanonicalTaskEnvelope[],
@@ -908,7 +973,7 @@ export class ParallelTaskScheduler {
       if (task.read_only) return true;
       const paths = task.allowed_paths.length > 0 ? task.allowed_paths : ['.'];
       for (const p of paths) {
-        const norm = path.normalize(p);
+        const norm = this.normalizeScopePath(p);
         for (const [lockedPath, ownerId] of this.activeFileLocks.entries()) {
           if (ownerId === task.task_id) continue;
           if (
@@ -929,7 +994,7 @@ export class ParallelTaskScheduler {
       if (task.read_only) return;
       const paths = task.allowed_paths.length > 0 ? task.allowed_paths : ['.'];
       for (const p of paths) {
-        this.activeFileLocks.set(path.normalize(p), task.task_id);
+        this.activeFileLocks.set(this.normalizeScopePath(p), task.task_id);
       }
     };
 
@@ -951,6 +1016,7 @@ export class ParallelTaskScheduler {
             assigned_to: t.assigned_to,
             role: t.role,
             status: 'cancelled',
+            execution_status: 'cancelled',
             summary: 'Cancelled via abort signal.',
             files_modified: [],
             validation_passed: false,
@@ -982,6 +1048,7 @@ export class ParallelTaskScheduler {
             assigned_to: task.assigned_to,
             role: task.role,
             status: 'cancelled',
+            execution_status: 'cancelled',
             summary: 'Skipped because a prerequisite dependency task failed.',
             files_modified: [],
             validation_passed: false,
@@ -999,10 +1066,26 @@ export class ParallelTaskScheduler {
       }
 
       if (readyTasks.length === 0 && running.size === 0 && pending.size > 0) {
-        // Deadlock or circular dependency fallback: run first pending task sequentially
-        const nextTask = pending.values().next().value!;
-        acquireLocks(nextTask);
-        readyTasks.push(nextTask);
+        // Explicit cycle or unsatisfied external dependency — do NOT bypass dependencies
+        for (const t of pending.values()) {
+          outcomes.set(t.task_id, {
+            task_id: t.task_id,
+            parent_id: t.parent_id,
+            assigned_to: t.assigned_to,
+            role: t.role,
+            status: 'failed',
+            execution_status: 'failed',
+            summary: 'DAG cycle or unsatisfied task dependency detected; execution halted safely.',
+            files_modified: [],
+            validation_passed: false,
+            validation_outputs: [],
+            duration_ms: 0,
+            error: 'Circular or missing DAG dependency',
+          });
+          this.onTaskSkipped?.(t, 'Circular or missing DAG dependency');
+        }
+        pending.clear();
+        break;
       }
 
       const promises = readyTasks.map(async (task) => {
@@ -1016,8 +1099,26 @@ export class ParallelTaskScheduler {
             worktreeInfo = await this.toolkit.createIsolatedWorktree(task.task_id);
           }
           const outcome = await executor(task, worktreeInfo?.worktreeDir);
-          if (worktreeInfo) {
+          if (worktreeInfo && this.toolkit) {
             outcome.worktree_used = worktreeInfo.worktreeDir;
+            if (outcome.status === 'completed' && !task.read_only) {
+              const mergeRes = await this.toolkit.integrateWorktreeChanges(
+                worktreeInfo.worktreeDir,
+                worktreeInfo.branchName,
+                task.allowed_paths,
+                task.assigned_to,
+              );
+              if (!mergeRes.ok) {
+                outcome.status = 'failed';
+                outcome.execution_status = 'failed';
+                outcome.error = `Worktree integration conflict: ${mergeRes.conflicts.join('; ')}`;
+                outcome.summary = `${outcome.summary}\n[Merge Conflict]: ${outcome.error}`;
+              } else if (mergeRes.integratedFiles.length > 0) {
+                const merged = new Set([...outcome.files_modified, ...mergeRes.integratedFiles]);
+                outcome.files_modified = Array.from(merged);
+                outcome.files_changed = outcome.files_modified;
+              }
+            }
           }
           outcomes.set(task.task_id, outcome);
         } catch (err) {
@@ -1027,6 +1128,7 @@ export class ParallelTaskScheduler {
             assigned_to: task.assigned_to,
             role: task.role,
             status: 'failed',
+            execution_status: 'failed',
             summary: `Execution error: ${(err as Error).message}`,
             files_modified: [],
             validation_passed: false,

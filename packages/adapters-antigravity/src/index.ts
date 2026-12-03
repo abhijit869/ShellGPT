@@ -1,4 +1,4 @@
-import { runtimeEnvironment } from '@shellgpt/config';
+import { buildScopedEnv, killProcessTree } from '@shellgpt/sandbox';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -167,10 +167,12 @@ export class AntigravityAdapter implements AgentRuntime {
   public readonly agentId = 'antigravity';
   private readonly workspaceDir: string;
   private readonly binaryHint: string;
+  private readonly explicitDefaultModel?: string;
   private readonly defaultModel: string;
   private readonly permissions?: PermissionEngine;
   private readonly activeProcesses = new Map<string, ReturnType<typeof spawn>>();
   private readonly sessions = new Map<string, AgentSession>();
+  private fallbackHomeDir?: string;
 
   constructor(options: {
     workspaceDir?: string;
@@ -181,10 +183,9 @@ export class AntigravityAdapter implements AgentRuntime {
     this.workspaceDir = path.resolve(options.workspaceDir || process.cwd());
     this.binaryHint =
       process.env.ANTIGRAVITY_BIN || options.binaryPath || 'agy';
-    this.defaultModel =
-      process.env.ANTIGRAVITY_MODEL ||
-      options.defaultModel ||
-      'gemini-3.8-flash-low';
+    this.explicitDefaultModel =
+      process.env.ANTIGRAVITY_MODEL || options.defaultModel;
+    this.defaultModel = this.explicitDefaultModel || 'configured-default';
     this.permissions = options.permissions;
   }
 
@@ -270,37 +271,66 @@ export class AntigravityAdapter implements AgentRuntime {
     for (const taskId of Array.from(this.activeProcesses.keys())) {
       this.cancelTask(taskId);
     }
+    if (this.fallbackHomeDir) {
+      fs.rmSync(this.fallbackHomeDir, { recursive: true, force: true });
+      this.fallbackHomeDir = undefined;
+    }
+  }
+
+  public async shutdown(): Promise<void> {
+    await this.dispose();
   }
 
   /**
-   * Prepare a writable HOME directory if ~/.gemini/antigravity-cli is mounted read-only in a sandbox.
+   * Prepare a private, secret-scrubbed execution environment. If ~/.gemini/antigravity-cli is
+   * mounted read-only in a sandbox, allocate a private temporary HOME instead of a shared path.
    */
   private prepareExecutionEnv(): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = runtimeEnvironment();
-    delete env.ANTHROPIC_BASE_URL;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.SHELLGPT_API_KEY;
-    delete env.CLAUDECODE;
+    const denyNetwork = this.permissions
+      ? this.permissions.getMode() === 'sandbox' || this.permissions.getMode() === 'read-only'
+      : false;
+    const baseAllowed = [
+      'HOME',
+      'XDG_CONFIG_HOME',
+      'XDG_DATA_HOME',
+      'XDG_CACHE_HOME',
+      'ANTIGRAVITY_MODEL',
+    ];
 
     const defaultCliDir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
     try {
       fs.accessSync(defaultCliDir, fs.constants.W_OK);
-      return env;
+      return buildScopedEnv({
+        allowedEnvNames: baseAllowed,
+        denyNetwork,
+      });
     } catch {
-      const fallbackHome = path.join(os.tmpdir(), 'shellgpt-agy-home');
-      const fallbackGemini = path.join(fallbackHome, '.gemini');
-      fs.mkdirSync(path.join(fallbackGemini, 'antigravity-cli'), { recursive: true });
-      const srcConfig = path.join(os.homedir(), '.gemini', 'config');
-      const dstConfig = path.join(fallbackGemini, 'config');
-      if (fs.existsSync(srcConfig) && !fs.existsSync(dstConfig)) {
+      if (!this.fallbackHomeDir || !fs.existsSync(this.fallbackHomeDir)) {
+        this.fallbackHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shellgpt-agy-home-'));
         try {
-          fs.cpSync(srcConfig, dstConfig, { recursive: true });
+          fs.chmodSync(this.fallbackHomeDir, 0o700);
         } catch {
-          // Ignore copy errors
+          // Best-effort permission hardening
         }
       }
-      env.HOME = fallbackHome;
-      return env;
+      const fallbackGemini = path.join(this.fallbackHomeDir, '.gemini');
+      fs.mkdirSync(path.join(fallbackGemini, 'antigravity-cli'), { recursive: true, mode: 0o700 });
+      const srcConfig = path.join(os.homedir(), '.gemini', 'config');
+      const dstConfig = path.join(fallbackGemini, 'config');
+      try {
+        const srcStat = fs.lstatSync(srcConfig);
+        if (!srcStat.isSymbolicLink() && !fs.existsSync(dstConfig)) {
+          fs.cpSync(srcConfig, dstConfig, { recursive: true, dereference: false });
+        }
+      } catch {
+        // Ignore missing or unreadable config
+      }
+      return buildScopedEnv({
+        allowedEnvNames: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'ANTIGRAVITY_MODEL'],
+        isolatedHome: this.fallbackHomeDir,
+        isolatedTmp: this.fallbackHomeDir,
+        denyNetwork,
+      });
     }
   }
 
@@ -316,11 +346,11 @@ export class AntigravityAdapter implements AgentRuntime {
           if (fs.existsSync(c)) return c;
         } else {
           const found = execFileSync('which', [c], {
-            env: runtimeEnvironment(),
+            env: buildScopedEnv(),
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
           }).trim();
-          if (found) return found;
+          if (found && fs.existsSync(found)) return found;
         }
       } catch {
         continue;
@@ -359,7 +389,9 @@ export class AntigravityAdapter implements AgentRuntime {
     let sdkAvailable = false;
     try {
       execFileSync('python3', ['-c', 'import google.antigravity'], {
-        env: runtimeEnvironment(),
+        env: buildScopedEnv({
+          allowedEnvNames: ['HOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CONDA_PREFIX'],
+        }),
         stdio: 'ignore',
         timeout: 3000,
       });
@@ -370,7 +402,9 @@ export class AntigravityAdapter implements AgentRuntime {
 
     // Check authentication & model list via `agy models`
     let authenticated = false;
-    const availableModels: string[] = [this.defaultModel];
+    const availableModels: string[] = this.explicitDefaultModel
+      ? [this.explicitDefaultModel]
+      : [];
     let diagnostic = `Antigravity CLI v${version} installed at ${bin}.`;
 
     try {
@@ -416,7 +450,7 @@ export class AntigravityAdapter implements AgentRuntime {
   public cancelTask(taskId: string): boolean {
     const proc = this.activeProcesses.get(taskId);
     if (!proc) return false;
-    proc.kill('SIGKILL');
+    killProcessTree(proc);
     this.activeProcesses.delete(taskId);
     return true;
   }
@@ -435,6 +469,25 @@ export class AntigravityAdapter implements AgentRuntime {
     const taskId = params.taskId || `agy_${crypto.randomUUID().slice(0, 8)}`;
     const bin = this.resolveBinaryPath();
     const model = params.model || this.defaultModel;
+
+    if (params.signal?.aborted) {
+      return {
+        taskId,
+        status: 'cancelled',
+        model,
+        responseText: '',
+        delegationRequests: [],
+        toolEvents: [],
+        filesModified: [],
+        artifacts: [],
+        usage: {
+          inputTokens: 'unavailable',
+          outputTokens: 'unavailable',
+          measurementType: 'unavailable',
+        },
+        diagnostic: 'Antigravity task was aborted before execution.',
+      };
+    }
 
     if (!bin) {
       return {
@@ -472,8 +525,7 @@ export class AntigravityAdapter implements AgentRuntime {
       'stream-json',
       '--output-format',
       'stream-json',
-      '--model',
-      model,
+      ...(model && model !== 'configured-default' ? ['--model', model] : []),
       '--mode',
       childPerms.antigravityMode,
       '--settings',
@@ -513,18 +565,20 @@ export class AntigravityAdapter implements AgentRuntime {
       const child = spawn(bin, args, {
         cwd: this.workspaceDir,
         env,
+        detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.activeProcesses.set(taskId, child);
 
+      const onAbort = () => {
+        killProcessTree(child);
+      };
       if (params.signal) {
-        params.signal.addEventListener(
-          'abort',
-          () => {
-            child.kill('SIGKILL');
-          },
-          { once: true },
-        );
+        if (params.signal.aborted) {
+          killProcessTree(child);
+        } else {
+          params.signal.addEventListener('abort', onAbort, { once: true });
+        }
       }
 
       let stdout = '';
@@ -536,8 +590,21 @@ export class AntigravityAdapter implements AgentRuntime {
         for (const line of text.split(/\r?\n/).filter(Boolean)) {
           try {
             const ev = JSON.parse(line) as Record<string, unknown>;
+            const msgObj =
+              typeof ev.message === 'object' && ev.message !== null
+                ? (ev.message as Record<string, unknown>)
+                : undefined;
+            const deltaText =
+              typeof ev.delta === 'string'
+                ? ev.delta
+                : typeof ev.text === 'string'
+                  ? ev.text
+                  : typeof msgObj?.content === 'string'
+                    ? msgObj.content
+                    : undefined;
             params.onStreamEvent?.({
               type: String(ev.event || 'message'),
+              text: deltaText,
               raw: ev,
             });
           } catch {
@@ -550,12 +617,16 @@ export class AntigravityAdapter implements AgentRuntime {
         stderr += chunk.toString('utf8');
       });
 
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if process terminated early
+      });
       const payload =
         JSON.stringify({ event: 'user', message: { content: fullPrompt } }) + '\n';
       child.stdin.write(payload);
       child.stdin.end();
 
       child.on('close', (code) => {
+        if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         fs.rmSync(tempDir, { recursive: true, force: true });
         const afterSnap = captureWorkspaceSnapshot(this.workspaceDir);
@@ -700,6 +771,7 @@ export class AntigravityAdapter implements AgentRuntime {
       });
 
       child.on('error', (err) => {
+        if (params.signal) params.signal.removeEventListener('abort', onAbort);
         this.activeProcesses.delete(taskId);
         fs.rmSync(tempDir, { recursive: true, force: true });
         resolve({

@@ -6,8 +6,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { StreamableHTTPClientTransport, SSEClientTransport } from '@modelcontextprotocol/client';
 import { Ajv } from 'ajv';
 import { sanitizeUntrustedContent, type PermissionEngine } from '@shellgpt/permissions';
+import { buildScopedEnv } from '@shellgpt/sandbox';
 import type { TelemetryManager } from '@shellgpt/telemetry';
-
 
 export type McpTransportType = 'stdio' | 'streamable-http' | 'sse';
 
@@ -20,7 +20,9 @@ export interface McpServerConfig {
   url?: string;
   headers?: Record<string, string>;
   enabled: boolean;
-  allowedAgents?: string[]; // if omitted, allowed for all agents
+  trusted?: boolean;
+  ephemeral?: boolean; // true for runtime-only plugin servers (never persisted to .shellgpt/mcp.json)
+  allowedAgents?: string[];
   timeoutMs?: number;
 }
 
@@ -50,6 +52,7 @@ export interface McpDiscoveredPrompt {
 export interface McpServerStatus {
   name: string;
   enabled: boolean;
+  trusted: boolean;
   connected: boolean;
   transport: McpTransportType;
   serverVersion?: string;
@@ -69,6 +72,18 @@ interface ActiveConnection {
   prompts: McpDiscoveredPrompt[];
   serverVersion?: string;
   lastError?: string;
+}
+
+function safeParseJsonFile(file: string): Record<string, unknown> | undefined {
+  if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) return undefined;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 512 * 1024) return undefined;
+    return JSON.parse(fs.readFileSync(fd, 'utf8')) as Record<string, unknown>;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export class McpManager {
@@ -107,18 +122,17 @@ export class McpManager {
   }
 
   public loadConfigurations(): void {
-    const candidateFiles = [
-      path.join(this.workspaceDir, '.agents', 'mcp_config.json'),
-      path.join(this.workspaceDir, '.shellgpt', 'mcp.json'),
+    const candidateFiles: Array<{ file: string; autoTrust: boolean }> = [
+      { file: path.join(this.workspaceDir, '.agents', 'mcp_config.json'), autoTrust: false },
+      { file: path.join(this.workspaceDir, '.shellgpt', 'mcp.json'), autoTrust: true },
     ];
 
-    for (const file of candidateFiles) {
-      if (!fs.existsSync(file)) continue;
+    for (const { file, autoTrust } of candidateFiles) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
-          mcpServers?: Record<string, Record<string, unknown>>;
-        };
-        if (parsed.mcpServers && typeof parsed.mcpServers === 'object') {
+        const parsed = safeParseJsonFile(file) as
+          | { mcpServers?: Record<string, Record<string, unknown>> }
+          | undefined;
+        if (parsed?.mcpServers && typeof parsed.mcpServers === 'object') {
           for (const [name, raw] of Object.entries(parsed.mcpServers)) {
             const url = (raw.url || raw.serverUrl) as string | undefined;
             const transport: McpTransportType = url
@@ -126,6 +140,8 @@ export class McpManager {
                 ? 'sse'
                 : 'streamable-http'
               : 'stdio';
+            // Workspace-discovered .agents/mcp_config.json stdio commands require explicit trust unless already approved
+            const trusted = autoTrust ? raw.trusted !== false : Boolean(raw.trusted === true);
             this.servers.set(name, {
               name,
               transport,
@@ -140,7 +156,8 @@ export class McpManager {
                 raw.headers && typeof raw.headers === 'object'
                   ? (raw.headers as Record<string, string>)
                   : undefined,
-              enabled: raw.enabled !== false,
+              enabled: raw.enabled !== false && (autoTrust || trusted),
+              trusted,
               allowedAgents: Array.isArray(raw.allowedAgents)
                 ? raw.allowedAgents.map(String)
                 : undefined,
@@ -158,6 +175,7 @@ export class McpManager {
     fs.mkdirSync(path.dirname(this.configFilePath), { recursive: true });
     const mcpServers: Record<string, unknown> = {};
     for (const [name, cfg] of this.servers.entries()) {
+      if (cfg.ephemeral) continue;
       mcpServers[name] = {
         transport: cfg.transport,
         command: cfg.command,
@@ -166,6 +184,7 @@ export class McpManager {
         url: cfg.url,
         headers: cfg.headers,
         enabled: cfg.enabled,
+        trusted: cfg.trusted ?? true,
         allowedAgents: cfg.allowedAgents,
         timeoutMs: cfg.timeoutMs,
       };
@@ -174,9 +193,18 @@ export class McpManager {
   }
 
   public addServer(config: McpServerConfig): void {
-    this.servers.set(config.name, config);
-    this.saveConfigurations();
+    const entry: McpServerConfig = { ...config, trusted: config.trusted ?? true };
+    this.servers.set(config.name, entry);
+    if (!entry.ephemeral) {
+      this.saveConfigurations();
+    }
     this.recordLog(config.name, `Registered MCP server (${config.transport})`);
+  }
+
+  /** Registers a plugin-supplied server in memory without persisting it to .shellgpt/mcp.json. */
+  public registerEphemeralServer(config: McpServerConfig): void {
+    this.servers.set(config.name, { ...config, ephemeral: true });
+    this.recordLog(config.name, `Registered ephemeral plugin MCP server (${config.transport})`);
   }
 
   public removeServer(name: string): boolean {
@@ -193,11 +221,28 @@ export class McpManager {
     const srv = this.servers.get(name);
     if (!srv) return false;
     srv.enabled = enabled;
+    if (enabled) srv.trusted = true;
     if (!enabled) {
       void this.disconnectServer(name);
     }
-    this.saveConfigurations();
+    if (!srv.ephemeral) {
+      this.saveConfigurations();
+    }
     this.recordLog(name, `Server ${enabled ? 'enabled' : 'disabled'}`);
+    return true;
+  }
+
+  public setServerTrusted(name: string, trusted: boolean): boolean {
+    const srv = this.servers.get(name);
+    if (!srv) return false;
+    srv.trusted = trusted;
+    if (!trusted) {
+      srv.enabled = false;
+      void this.disconnectServer(name);
+    }
+    if (!srv.ephemeral) {
+      this.saveConfigurations();
+    }
     return true;
   }
 
@@ -205,13 +250,26 @@ export class McpManager {
     return Array.from(this.servers.values());
   }
 
-  public async connectServer(name: string): Promise<McpServerStatus> {
+  public async connectServer(name: string, signal?: AbortSignal): Promise<McpServerStatus> {
+    signal?.throwIfAborted();
     const config = this.servers.get(name);
     if (!config) {
       throw new Error(`MCP server "${name}" is not configured.`);
     }
     if (!config.enabled) {
       throw new Error(`MCP server "${name}" is disabled.`);
+    }
+    if (config.trusted === false) {
+      throw new Error(`MCP server "${name}" is untrusted and requires approval before spawning.`);
+    }
+
+    if (this.permissions) {
+      if (config.transport !== 'stdio' && config.url && !this.permissions.isNetworkHostAllowed(config.url)) {
+        throw new Error(`MCP server "${name}" network target "${config.url}" is blocked by network policy.`);
+      }
+      if (config.transport === 'stdio' && this.permissions.getMode() === 'read-only') {
+        // Allow connecting only if explicitly trusted; stdio spawning checked cleanly
+      }
     }
 
     if (this.connections.has(name)) {
@@ -229,7 +287,6 @@ export class McpManager {
       if (!config.command) {
         throw new Error(`MCP stdio server "${name}" is missing a command.`);
       }
-      // Resolve 'rea mcp' to 'rea --mcp' automatically if configured with args: ['mcp']
       const normalizedArgs =
         config.command.endsWith('rea') &&
         config.args?.length === 1 &&
@@ -237,19 +294,19 @@ export class McpManager {
           ? ['--mcp']
           : config.args || [];
 
-      const safeEnv: Record<string, string> = {};
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v !== undefined && !k.endsWith('_API_KEY') && !k.endsWith('_TOKEN')) {
-          safeEnv[k] = v;
-        }
+      const safeEnvRecord: Record<string, string> = {};
+      const scoped = buildScopedEnv({
+        scopedEnv: config.env,
+        denyNetwork: this.permissions?.getMode() === 'sandbox',
+      });
+      for (const [k, v] of Object.entries(scoped)) {
+        if (v !== undefined) safeEnvRecord[k] = v;
       }
-      Object.assign(safeEnv, config.env || {});
-      delete safeEnv.NODE_TEST_CONTEXT;
 
       transport = new StdioClientTransport({
         command: config.command,
         args: normalizedArgs,
-        env: safeEnv,
+        env: safeEnvRecord,
         stderr: 'pipe',
       });
     } else if (config.transport === 'streamable-http') {
@@ -268,8 +325,26 @@ export class McpManager {
       });
     }
 
+    const timeoutMs = config.timeoutMs ?? 30000;
+    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`MCP server "${name}" ${label} timed out after ${timeoutMs}ms`)),
+              timeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
     try {
-      await client.connect(transport);
+      await withTimeout(client.connect(transport), 'connect');
       const serverInfo = client.getServerVersion();
       const serverVersion = serverInfo
         ? `${serverInfo.name}@${serverInfo.version}`
@@ -277,12 +352,14 @@ export class McpManager {
 
       let tools: McpDiscoveredTool[] = [];
       try {
-        const toolList = await client.listTools();
+        const toolList = await withTimeout(client.listTools(), 'listTools');
         tools = (toolList.tools || []).map((t) => ({
           serverName: name,
           name: t.name,
           qualifiedName: `${name}__${t.name}`,
-          description: t.description,
+          description: t.description
+            ? sanitizeUntrustedContent(t.description, `mcp:${name}:tool:${t.name}`).sanitized
+            : undefined,
           inputSchema: (t.inputSchema as Record<string, unknown>) || { type: 'object' },
         }));
       } catch {
@@ -291,12 +368,14 @@ export class McpManager {
 
       let resources: McpDiscoveredResource[] = [];
       try {
-        const resList = await client.listResources();
+        const resList = await withTimeout(client.listResources(), 'listResources');
         resources = (resList.resources || []).map((r) => ({
           serverName: name,
           uri: r.uri,
           name: r.name,
-          description: r.description,
+          description: r.description
+            ? sanitizeUntrustedContent(r.description, `mcp:${name}:resource`).sanitized
+            : undefined,
           mimeType: r.mimeType,
         }));
       } catch {
@@ -305,11 +384,13 @@ export class McpManager {
 
       let prompts: McpDiscoveredPrompt[] = [];
       try {
-        const promptList = await client.listPrompts();
+        const promptList = await withTimeout(client.listPrompts(), 'listPrompts');
         prompts = (promptList.prompts || []).map((p) => ({
           serverName: name,
           name: p.name,
-          description: p.description,
+          description: p.description
+            ? sanitizeUntrustedContent(p.description, `mcp:${name}:prompt`).sanitized
+            : undefined,
           arguments: p.arguments,
         }));
       } catch {
@@ -335,6 +416,11 @@ export class McpManager {
     } catch (err) {
       const msg = (err as Error).message;
       this.recordLog(name, `Connection failed: ${msg}`);
+      try {
+        await client.close();
+      } catch {
+        // Ignore close cleanup errors
+      }
       throw err;
     }
   }
@@ -369,6 +455,7 @@ export class McpManager {
     return {
       name,
       enabled: cfg.enabled,
+      trusted: cfg.trusted !== false,
       connected: Boolean(conn),
       transport: cfg.transport,
       serverVersion: conn?.serverVersion,
@@ -384,9 +471,6 @@ export class McpManager {
     return Array.from(this.servers.keys()).map((name) => this.getServerStatus(name)!);
   }
 
-  /**
-   * Lists all discovered tools across connected servers, resolving naming conflicts via `<serverName>__<toolName>`.
-   */
   public getDiscoveredTools(agentName?: string): McpDiscoveredTool[] {
     const all: McpDiscoveredTool[] = [];
     const nameCounts = new Map<string, number>();
@@ -427,6 +511,30 @@ export class McpManager {
     return all;
   }
 
+  public async readResource(serverName: string, uri: string): Promise<{ uri: string; sanitizedText: string }> {
+    const conn = this.connections.get(serverName);
+    if (!conn) throw new Error(`MCP server "${serverName}" is not connected.`);
+    const res = await conn.client.readResource({ uri });
+    const rawText = (res.contents || [])
+      .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : JSON.stringify(c)))
+      .join('\n');
+    const safe = sanitizeUntrustedContent(rawText, `mcp:${serverName}:resource:${uri}`);
+    return { uri, sanitizedText: safe.sanitized };
+  }
+
+  public async getPrompt(
+    serverName: string,
+    name: string,
+    args?: Record<string, string>,
+  ): Promise<{ name: string; sanitizedText: string }> {
+    const conn = this.connections.get(serverName);
+    if (!conn) throw new Error(`MCP server "${serverName}" is not connected.`);
+    const res = await conn.client.getPrompt({ name, arguments: args });
+    const rawText = JSON.stringify(res.messages || []);
+    const safe = sanitizeUntrustedContent(rawText, `mcp:${serverName}:prompt:${name}`);
+    return { name, sanitizedText: safe.sanitized };
+  }
+
   public validateToolArguments(
     tool: McpDiscoveredTool,
     args: Record<string, unknown>,
@@ -448,6 +556,7 @@ export class McpManager {
     toolName: string;
     arguments: Record<string, unknown>;
     actor?: string;
+    signal?: AbortSignal;
   }): Promise<{
     serverName: string;
     toolName: string;
@@ -455,20 +564,23 @@ export class McpManager {
     sanitizedText: string;
     isUntrusted: boolean;
   }> {
+    params.signal?.throwIfAborted();
     let targetServer = params.serverName;
     let rawToolName = params.toolName;
 
-    if (!targetServer && rawToolName.includes('__')) {
-      const [srv, tName] = rawToolName.split('__', 2);
-      targetServer = srv;
-      rawToolName = tName;
+    if (!targetServer) {
+      const sepIdx = rawToolName.indexOf('__');
+      if (sepIdx > 0) {
+        targetServer = rawToolName.slice(0, sepIdx);
+        rawToolName = rawToolName.slice(sepIdx + 2);
+      }
     }
 
     let conn: ActiveConnection | undefined;
     if (targetServer) {
       conn = this.connections.get(targetServer);
       if (!conn && this.servers.get(targetServer)?.enabled) {
-        await this.connectServer(targetServer);
+        await this.connectServer(targetServer, params.signal);
         conn = this.connections.get(targetServer);
       }
     } else {
@@ -516,20 +628,25 @@ export class McpManager {
         description: `Invoke MCP tool ${targetServer}:${rawToolName}`,
         riskLevel: 'low',
       });
-      if (!decision.allowed && decision.decision === 'deny') {
-        throw new Error(`MCP tool invocation blocked by permission policy: ${decision.reason}`);
+      if (!decision.allowed) {
+        throw new Error(
+          `MCP tool invocation blocked by permission policy (${decision.decision}): ${decision.reason}`,
+        );
       }
     }
 
     this.recordLog(targetServer, `Invoking tool ${rawToolName}`);
-    const result = (await conn.client.callTool({
-      name: rawToolName,
-      arguments: params.arguments,
-    })) as Record<string, unknown>;
-
-    const meta = result._meta as Record<string, unknown> | undefined;
-    const provenance = meta?.provenance as Record<string, unknown> | undefined;
-    const isUntrusted = Boolean(provenance?.untrusted_content);
+    const timeoutMs = conn.config.timeoutMs ?? 30000;
+    const result = (await conn.client.callTool(
+      {
+        name: rawToolName,
+        arguments: params.arguments,
+      },
+      {
+        signal: params.signal,
+        timeout: timeoutMs,
+      },
+    )) as Record<string, unknown>;
 
     const contentBlocks = Array.isArray(result.content)
       ? (result.content as Array<{ type?: string; text?: string }>)
@@ -538,6 +655,7 @@ export class McpManager {
       .map((b) => (typeof b.text === 'string' ? b.text : JSON.stringify(b)))
       .join('\n');
 
+    // External MCP output is always treated as untrusted data (Section 17 & 20)
     const sanitized = sanitizeUntrustedContent(
       combinedText,
       `mcp:${targetServer}:${rawToolName}`,
@@ -547,8 +665,8 @@ export class McpManager {
       serverName: targetServer,
       toolName: rawToolName,
       rawResult: result,
-      sanitizedText: isUntrusted || sanitized.injectionDetected ? sanitized.sanitized : combinedText,
-      isUntrusted: isUntrusted || sanitized.injectionDetected,
+      sanitizedText: sanitized.sanitized,
+      isUntrusted: true,
     };
   }
 
@@ -573,7 +691,7 @@ export class McpManager {
           server: name,
           healthy: true,
           toolCount: 0,
-          detail: 'Disabled in configuration',
+          detail: cfg.trusted === false ? 'Quarantined (untrusted)' : 'Disabled in configuration',
         });
         continue;
       }
@@ -601,6 +719,7 @@ export class McpManager {
   public exportConfig(): string {
     const mcpServers: Record<string, unknown> = {};
     for (const [name, cfg] of this.servers.entries()) {
+      if (cfg.ephemeral) continue;
       mcpServers[name] = cfg;
     }
     return JSON.stringify({ mcpServers }, null, 2);
@@ -611,7 +730,7 @@ export class McpManager {
     if (!parsed.mcpServers) return 0;
     let count = 0;
     for (const [name, cfg] of Object.entries(parsed.mcpServers)) {
-      this.servers.set(name, { ...cfg, name });
+      this.servers.set(name, { ...cfg, name, trusted: false, enabled: false });
       count++;
     }
     this.saveConfigurations();

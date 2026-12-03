@@ -1,7 +1,8 @@
-import { runtimeEnvironment } from '@shellgpt/config';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import * as crypto from 'node:crypto';
+import type { PermissionEngine } from '@shellgpt/permissions';
+import { runSandboxedProcess } from '@shellgpt/sandbox';
 
 export type HookEventName =
   | 'SessionStart'
@@ -65,40 +66,67 @@ export interface HookExecutionResult {
   injectSteps?: Array<Record<string, unknown>>;
   terminationBehavior?: '' | 'terminate' | 'force_continue';
   timedOut?: boolean;
+  cancelled?: boolean;
   error?: string;
+}
+
+function computeHookDigest(cfg: NamedHookConfig): string {
+  const normalized: Record<string, unknown> = {};
+  for (const key of Object.keys(cfg).sort()) {
+    if (key === 'trusted') continue;
+    normalized[key] = cfg[key];
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
 }
 
 export class HookEngine {
   private readonly workspaceDir: string;
-  private readonly hooks = new Map<string, { config: NamedHookConfig; baseDir: string }>();
+  private readonly permissions?: PermissionEngine;
+  private readonly hooks = new Map<
+    string,
+    { config: NamedHookConfig; baseDir: string; sha256: string }
+  >();
   private requireExplicitTrust = true;
-  private readonly trustedHookNames = new Set<string>();
+  private readonly trustedHookHashes = new Map<string, string>(); // hookName -> approved sha256
 
-  constructor(workspaceDir: string = process.cwd(), requireExplicitTrust = true) {
+  constructor(
+    workspaceDir: string = process.cwd(),
+    requireExplicitTrust = true,
+    permissions?: PermissionEngine,
+  ) {
     this.workspaceDir = path.resolve(workspaceDir);
     this.requireExplicitTrust = requireExplicitTrust;
+    this.permissions = permissions;
     this.loadConfigs();
   }
 
   public loadConfigs(): void {
     this.hooks.clear();
+    this.trustedHookHashes.clear();
     const candidates = [
       path.join(this.workspaceDir, '.agents', 'hooks.json'),
       path.join(this.workspaceDir, '.shellgpt', 'hooks.json'),
     ];
 
     for (const file of candidates) {
-      if (!fs.existsSync(file)) continue;
+      if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) continue;
       try {
-        const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<
-          string,
-          NamedHookConfig
-        >;
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        let content: string;
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile() || stat.size > 256 * 1024) continue;
+          content = fs.readFileSync(fd, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        const raw = JSON.parse(content) as Record<string, NamedHookConfig>;
         for (const [name, cfg] of Object.entries(raw)) {
-          this.hooks.set(name, { config: cfg, baseDir: path.dirname(file) });
-          if (cfg.trusted === true) {
-            this.trustedHookNames.add(name);
-          }
+          this.hooks.set(name, {
+            config: cfg,
+            baseDir: path.dirname(file),
+            sha256: computeHookDigest(cfg),
+          });
         }
       } catch {
         // Ignore invalid hooks.json
@@ -111,17 +139,44 @@ export class HookEngine {
     config: NamedHookConfig,
     options: { trusted?: boolean; baseDir?: string } = {},
   ): void {
+    const sha256 = computeHookDigest(config);
     this.hooks.set(name, {
       config,
       baseDir: options.baseDir || this.workspaceDir,
+      sha256,
     });
-    if (options.trusted || config.trusted) {
-      this.trustedHookNames.add(name);
+    this.trustedHookHashes.delete(name);
+    if (options.trusted) {
+      this.trustedHookHashes.set(name, sha256);
     }
   }
 
-  public trustHook(name: string): void {
-    this.trustedHookNames.add(name);
+  public trustHook(name: string): boolean {
+    const entry = this.hooks.get(name);
+    if (!entry) return false;
+    this.trustedHookHashes.set(name, entry.sha256);
+    return true;
+  }
+
+  public trustHookWithDigest(name: string, expectedSha256: string): boolean {
+    const entry = this.hooks.get(name);
+    if (!entry || entry.sha256 !== expectedSha256) return false;
+    this.trustedHookHashes.set(name, entry.sha256);
+    return true;
+  }
+
+  public getHookDigest(name: string): string | undefined {
+    return this.hooks.get(name)?.sha256;
+  }
+
+  public untrustHook(name: string): void {
+    this.trustedHookHashes.delete(name);
+  }
+
+  public isHookTrusted(name: string): boolean {
+    const entry = this.hooks.get(name);
+    if (!entry) return false;
+    return this.trustedHookHashes.get(name) === entry.sha256;
   }
 
   public setHookEnabled(name: string, enabled: boolean): boolean {
@@ -131,16 +186,29 @@ export class HookEngine {
     return true;
   }
 
-  public listHooks(): Array<{ name: string; enabled: boolean; trusted: boolean; events: string[] }> {
-    const list: Array<{ name: string; enabled: boolean; trusted: boolean; events: string[] }> = [];
-    for (const [name, { config }] of this.hooks.entries()) {
-      const events = Object.keys(config).filter(
+  public listHooks(): Array<{
+    name: string;
+    enabled: boolean;
+    trusted: boolean;
+    sha256: string;
+    events: string[];
+  }> {
+    const list: Array<{
+      name: string;
+      enabled: boolean;
+      trusted: boolean;
+      sha256: string;
+      events: string[];
+    }> = [];
+    for (const [name, entry] of this.hooks.entries()) {
+      const events = Object.keys(entry.config).filter(
         (k) => k !== 'enabled' && k !== 'trusted',
       );
       list.push({
         name,
-        enabled: config.enabled !== false,
-        trusted: this.trustedHookNames.has(name),
+        enabled: entry.config.enabled !== false,
+        trusted: this.isHookTrusted(name),
+        sha256: entry.sha256,
         events,
       });
     }
@@ -161,7 +229,9 @@ export class HookEngine {
   public async emit(
     event: HookEventName,
     payload: Omit<HookExecutionPayload, 'hookEventName'>,
+    signal?: AbortSignal,
   ): Promise<HookExecutionResult[]> {
+    signal?.throwIfAborted();
     const results: HookExecutionResult[] = [];
     const aliasEvents: HookEventName[] = [event];
     if (event === 'BeforeToolExecution') aliasEvents.push('PreToolUse');
@@ -171,14 +241,16 @@ export class HookEngine {
     if (event === 'UserPromptReceived') aliasEvents.push('PreInvocation');
     if (event === 'SessionStopped') aliasEvents.push('Stop');
 
-    for (const [hookName, { config, baseDir }] of this.hooks.entries()) {
+    for (const [hookName, entry] of this.hooks.entries()) {
+      if (signal?.aborted) break;
+      const { config, baseDir } = entry;
       if (config.enabled === false) continue;
 
-      if (this.requireExplicitTrust && !this.trustedHookNames.has(hookName)) {
+      if (this.requireExplicitTrust && !this.isHookTrusted(hookName)) {
         results.push({
           hookName,
           event,
-          error: `Skipped untrusted hook "${hookName}". Trust it explicitly before execution.`,
+          error: `Skipped untrusted hook "${hookName}" (sha256=${entry.sha256.slice(0, 12)}). Trust it explicitly before execution.`,
         });
         continue;
       }
@@ -193,19 +265,27 @@ export class HookEngine {
             if (!this.matchesTool(group.matcher, payload.toolCall?.name)) continue;
             for (const handler of group.hooks || []) {
               results.push(
-                await this.runCommandHandler(hookName, event, handler, baseDir, {
-                  ...payload,
-                  hookEventName: event,
-                }),
+                await this.runCommandHandler(
+                  hookName,
+                  event,
+                  handler,
+                  baseDir,
+                  { ...payload, hookEventName: event },
+                  signal,
+                ),
               );
             }
           } else if (item && typeof item === 'object' && 'command' in item) {
             const handler = item as HookHandlerSpec;
             results.push(
-              await this.runCommandHandler(hookName, event, handler, baseDir, {
-                ...payload,
-                hookEventName: event,
-              }),
+              await this.runCommandHandler(
+                hookName,
+                event,
+                handler,
+                baseDir,
+                { ...payload, hookEventName: event },
+                signal,
+              ),
             );
           }
         }
@@ -221,7 +301,44 @@ export class HookEngine {
     handler: HookHandlerSpec,
     baseDir: string,
     payload: HookExecutionPayload,
+    signal?: AbortSignal,
   ): Promise<HookExecutionResult> {
+    if (signal?.aborted) {
+      return {
+        hookName,
+        event,
+        cancelled: true,
+        error: `Hook "${hookName}" cancelled before execution.`,
+      };
+    }
+
+    if (this.permissions) {
+      if (this.permissions.getMode() === 'read-only') {
+        return {
+          hookName,
+          event,
+          decision: 'deny',
+          error: `Hook "${hookName}" blocked in read-only permission mode.`,
+        };
+      }
+      const perm = await this.permissions.checkPermission({
+        id: `hook_${crypto.randomUUID().slice(0, 8)}`,
+        actor: `hook:${hookName}`,
+        category: 'shell_command',
+        target: handler.command,
+        description: `Execute approved hook "${hookName}" for ${event}: ${handler.command}`,
+        riskLevel: 'medium',
+      });
+      if (!perm.allowed) {
+        return {
+          hookName,
+          event,
+          decision: perm.decision === 'deny' ? 'deny' : 'ask',
+          error: `Hook "${hookName}" denied by permission policy (${perm.reason}).`,
+        };
+      }
+    }
+
     const timeoutMs = (handler.timeout ?? 30) * 1000;
     const shellBin = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
     const shellArgs =
@@ -229,85 +346,61 @@ export class HookEngine {
         ? ['/d', '/s', '/c', handler.command]
         : ['-c', handler.command];
 
-    return new Promise<HookExecutionResult>((resolve) => {
-      const child = spawn(shellBin, shellArgs, {
-        cwd: baseDir,
-        env: runtimeEnvironment(),
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGKILL');
-      }, timeoutMs);
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      // Hooks that do not consume stdin may exit before the payload is flushed.
-      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EPIPE') stderr += `Hook stdin error: ${error.message}`;
-      });
-      child.stdin.write(JSON.stringify(payload) + '\n');
-      child.stdin.end();
-
-      child.on('close', () => {
-        clearTimeout(timer);
-        if (timedOut) {
-          resolve({
-            hookName,
-            event,
-            timedOut: true,
-            error: `Hook "${hookName}" timed out after ${handler.timeout ?? 30}s`,
-          });
-          return;
-        }
-        try {
-          const parsed = stdout.trim()
-            ? (JSON.parse(stdout.trim()) as Record<string, unknown>)
-            : {};
-          resolve({
-            hookName,
-            event,
-            decision: parsed.decision as HookExecutionResult['decision'],
-            reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
-            overwrite:
-              parsed.overwrite && typeof parsed.overwrite === 'object'
-                ? (parsed.overwrite as Record<string, unknown>)
-                : undefined,
-            injectSteps: Array.isArray(parsed.injectSteps)
-              ? (parsed.injectSteps as Array<Record<string, unknown>>)
-              : undefined,
-            terminationBehavior:
-              typeof parsed.terminationBehavior === 'string'
-                ? (parsed.terminationBehavior as HookExecutionResult['terminationBehavior'])
-                : undefined,
-          });
-        } catch {
-          resolve({
-            hookName,
-            event,
-            error: stderr.trim() || 'Hook returned non-JSON output',
-          });
-        }
-      });
-
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({
-          hookName,
-          event,
-          error: err.message,
-        });
-      });
+    const res = await runSandboxedProcess({
+      command: shellBin,
+      args: shellArgs,
+      cwd: baseDir,
+      workspaceRoot: this.workspaceDir,
+      timeoutMs,
+      signal,
+      sandboxMode: this.permissions?.getMode() === 'sandbox' ? 'strict' : 'restricted',
+      networkPolicy: this.permissions?.getNetworkPolicy().policy ?? 'deny',
+      stdinData: JSON.stringify(payload) + '\n',
     });
+
+    if (res.cancelled) {
+      return {
+        hookName,
+        event,
+        cancelled: true,
+        error: `Hook "${hookName}" cancelled.`,
+      };
+    }
+    if (res.timedOut) {
+      return {
+        hookName,
+        event,
+        timedOut: true,
+        error: `Hook "${hookName}" timed out after ${handler.timeout ?? 30}s`,
+      };
+    }
+    try {
+      const parsed = res.stdout.trim()
+        ? (JSON.parse(res.stdout.trim()) as Record<string, unknown>)
+        : {};
+      return {
+        hookName,
+        event,
+        decision: parsed.decision as HookExecutionResult['decision'],
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+        overwrite:
+          parsed.overwrite && typeof parsed.overwrite === 'object'
+            ? (parsed.overwrite as Record<string, unknown>)
+            : undefined,
+        injectSteps: Array.isArray(parsed.injectSteps)
+          ? (parsed.injectSteps as Array<Record<string, unknown>>)
+          : undefined,
+        terminationBehavior:
+          typeof parsed.terminationBehavior === 'string'
+            ? (parsed.terminationBehavior as HookExecutionResult['terminationBehavior'])
+            : undefined,
+      };
+    } catch {
+      return {
+        hookName,
+        event,
+        error: res.stderr.trim() || 'Hook returned non-JSON output',
+      };
+    }
   }
 }

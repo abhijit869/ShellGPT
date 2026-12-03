@@ -23,6 +23,9 @@
       "@shellgpt/permissions": [
         "./packages/permissions/src/index.ts"
       ],
+      "@shellgpt/sandbox": [
+        "./packages/sandbox/src/index.ts"
+      ],
       "@shellgpt/memory": [
         "./packages/memory/src/index.ts"
       ],
@@ -31,6 +34,15 @@
       ],
       "@shellgpt/mcp": [
         "./packages/mcp/src/index.ts"
+      ],
+      "@shellgpt/mcp-server": [
+        "./packages/mcp-server/src/index.ts"
+      ],
+      "@shellgpt/hermes-bridge": [
+        "./packages/hermes-bridge/src/index.ts"
+      ],
+      "@shellgpt/adapters-hermes": [
+        "./packages/adapters-hermes/src/index.ts"
       ],
       "@shellgpt/rea": [
         "./packages/rea/src/index.ts"

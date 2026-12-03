@@ -5,6 +5,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { SHELLGPT_VERSION, getCliHelpText } from '../apps/cli/src/index.ts';
 import { NATIVE_SKILL_CATALOG } from '@shellgpt/skills';
 import { BUILTIN_WORKER_ROLES } from '@shellgpt/agents';
@@ -14,6 +15,11 @@ const packagesDir = path.join(rootDir, 'packages');
 const pkgList = fs.readdirSync(packagesDir);
 
 console.log(`Building & verifying ShellGPT v${SHELLGPT_VERSION}...`);
+execFileSync(process.execPath, [path.join(rootDir, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], {
+  cwd: rootDir,
+  stdio: 'inherit',
+});
+console.log(`- TypeScript strict check (tsc --noEmit) passed`);
 console.log(`- Verified ${pkgList.length} monorepo packages: ${pkgList.join(', ')}`);
 console.log(`- Verified ${NATIVE_SKILL_CATALOG.length} native skills`);
 console.log(`- Verified ${Object.keys(BUILTIN_WORKER_ROLES).length} configurable worker roles`);

@@ -20,7 +20,19 @@ export class ClaudeAdapter {
     this.enabled = options.enabled ?? false;
     this.binaryHint = process.env.CLAUDE_BIN || options.binaryPath || 'claude';
     this.defaultModel =
-      process.env.CLAUDE_MODEL || options.defaultModel || 'claude-sonnet-5-5';
+      process.env.CLAUDE_MODEL || options.defaultModel || 'configured-default';
+  }
+
+  public async checkAvailability(): Promise<{ available: boolean; detail: string }> {
+    const status = this.getStatus();
+    return {
+      available: status.installed && !status.symlinkPresent,
+      detail: status.diagnostic,
+    };
+  }
+
+  public async shutdown(): Promise<void> {
+    // Stateless binary inspection adapter
   }
 
   public getStatus(): ClaudeAdapterStatus {
@@ -39,7 +51,7 @@ export class ClaudeAdapter {
             const exists = fs.existsSync(c);
             return {
               enabled: this.enabled,
-              installed: true,
+              installed: exists,
               symlinkPresent: true,
               binaryPath: c,
               symlinkTarget: target,
@@ -67,12 +79,27 @@ export class ClaudeAdapter {
             stdio: ['ignore', 'pipe', 'ignore'],
           }).trim();
           if (found) {
+            const exists = fs.existsSync(found);
+            let symlinkPresent = false;
+            let symlinkTarget: string | undefined;
+            try {
+              const st = fs.lstatSync(found);
+              if (st.isSymbolicLink()) {
+                symlinkPresent = true;
+                symlinkTarget = fs.readlinkSync(found);
+              }
+            } catch {
+              // Ignore
+            }
             return {
               enabled: this.enabled,
-              installed: true,
-              symlinkPresent: false,
+              installed: exists,
+              symlinkPresent,
               binaryPath: found,
-              diagnostic: `Claude Code CLI installed at ${found} (enabled=${this.enabled}).`,
+              symlinkTarget,
+              diagnostic: exists
+                ? `Claude Code CLI installed at ${found} (enabled=${this.enabled}).`
+                : `Claude Code symlink at ${found} -> ${symlinkTarget || 'unknown'} is broken.`,
             };
           }
         } catch {

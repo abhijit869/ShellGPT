@@ -31,9 +31,9 @@ def route(model):
     if not isinstance(model, str):
         raise APIError('model must be a string')
     provider, _, selected = model.partition('/')
-    defaults = {'codex': os.getenv('CODEX_MODEL', 'gpt-6-astra'),
-                'antigravity': os.getenv('ANTIGRAVITY_MODEL', 'gemini-3.8-flash-low'),
-                'anthropic': os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-5-5')}
+    defaults = {'codex': os.getenv('CODEX_MODEL', ''),
+                'antigravity': os.getenv('ANTIGRAVITY_MODEL', ''),
+                'anthropic': os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-4-6')}
     if provider not in defaults:
         raise APIError('Use model codex, antigravity, anthropic, or provider/model-id.')
     return provider, selected or defaults[provider]
@@ -121,9 +121,10 @@ def cli_generate(body):
         schema.write_text(json.dumps(SCHEMA))
         if provider == 'codex':
             output = Path(directory) / 'result.json'
+            model_args = ['-m', model] if model else []
             command = [os.getenv('CODEX_BIN', 'codex'), 'exec', '--ignore-user-config',
                        '--ephemeral', '--sandbox', 'read-only', '--skip-git-repo-check',
-                       '--color', 'never', '--json', '-m', model,
+                       '--color', 'never', '--json', *model_args,
                        '--output-schema', str(schema), '--output-last-message', str(output), '-']
             raw = command_run(command, prompt, directory)
             if not output.exists():
@@ -131,16 +132,27 @@ def cli_generate(body):
             result = json.loads(output.read_text())
             usage = {}
             for line in raw.splitlines():
-                event = json.loads(line)
-                if event.get('type') == 'turn.completed':
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get('type') == 'turn.completed':
                     usage = event.get('usage', {})
         elif provider == 'antigravity':
+            model_args = ['--model', model] if model else []
             command = [os.getenv('ANTIGRAVITY_BIN', 'agy'), '--input-format', 'stream-json',
-                       '--output-format', 'stream-json', '--model', model, '--mode', 'plan',
+                       '--output-format', 'stream-json', *model_args, '--mode', 'plan',
                        '--settings', '{"toolPermission":"strict"}', '--sandbox',
                        '--disable-slash-commands', '--json-schema', str(schema)]
             raw = command_run(command, json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n', directory)
-            results = [event['result'] for line in raw.splitlines() if (event := json.loads(line)).get('event') == 'result']
+            results = []
+            for line in raw.splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get('event') == 'result' and 'result' in event:
+                    results.append(event['result'])
             if not results or results[-1].get('status') != 'SUCCESS':
                 raise APIError('Antigravity returned no successful result. Check account quota.', 502)
             envelope = results[-1]

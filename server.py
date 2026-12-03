@@ -91,6 +91,8 @@ def run_claude(model, system, prompt, limit):
     if system:
         command += ['--system-prompt', system]
     env = os.environ.copy()
+    for secret_key in ('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'SHELLGPT_API_KEY', 'CLAUDECODE'):
+        env.pop(secret_key, None)
     if limit is not None:
         env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(limit)
     try:

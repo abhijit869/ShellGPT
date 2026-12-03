@@ -1,36 +1,204 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
+import { z } from 'zod';
 import type { SkillManager } from '@shellgpt/skills';
-import type { HookEngine } from '@shellgpt/hooks';
-import type { McpManager } from '@shellgpt/mcp';
+import type { HookEngine, NamedHookConfig } from '@shellgpt/hooks';
+import type { McpManager, McpServerConfig } from '@shellgpt/mcp';
+
+export type PluginQuarantineState =
+  | 'DISCOVERED'
+  | 'INSPECTED'
+  | 'VALIDATED'
+  | 'APPROVED'
+  | 'ENABLED'
+  | 'DISABLED'
+  | 'REJECTED';
+
+export interface PluginSecurityInspection {
+  sha256: string;
+  license?: string;
+  executableScripts: string[];
+  networkUrls: string[];
+  envRefs: string[];
+  hookEvents: string[];
+  requestedMcpServers: string[];
+  findings: string[];
+  riskLevel: 'low' | 'medium' | 'high';
+}
 
 export interface PluginManifest {
   id: string;
   name: string;
+  version?: string;
+  description?: string;
+  license?: string;
   author?: string | { name: string; url?: string };
   homepage?: string;
   repository?: string | { type: string; url: string };
   disabled?: boolean;
   directory: string;
   enabled: boolean;
+  state: PluginQuarantineState;
+  approvedSha256?: string;
+  inspection: PluginSecurityInspection;
   skillsCount: number;
   hasRules: boolean;
   hasHooks: boolean;
   hasMcpConfig: boolean;
 }
 
+const PluginManifestJsonSchema = z.object({
+  name: z.string().min(1).max(128).optional(),
+  version: z.string().optional(),
+  description: z.string().optional(),
+  license: z.string().optional(),
+  author: z.union([z.string(), z.object({ name: z.string(), url: z.string().optional() })]).optional(),
+  homepage: z.string().optional(),
+  repository: z.union([z.string(), z.object({ type: z.string(), url: z.string() })]).optional(),
+  disabled: z.boolean().optional(),
+});
+
+function readNoFollowSync(filePath: string, maxBytes = 256 * 1024): string {
+  if (fs.lstatSync(filePath).isSymbolicLink()) {
+    throw new Error(`Refusing symlinked plugin file: ${filePath}`);
+  }
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new Error(`Invalid or oversized plugin file: ${filePath}`);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export class PluginManager {
   private readonly workspaceDir: string;
   private readonly plugins = new Map<string, PluginManifest>();
-  private readonly configOverrides: Record<string, { enabled: boolean }>;
+  private readonly configOverrides: Record<
+    string,
+    { enabled: boolean; sha256?: string; approvedAt?: string }
+  >;
 
   constructor(
     workspaceDir: string = process.cwd(),
-    configOverrides: Record<string, { enabled: boolean }> = {},
+    configOverrides: Record<
+      string,
+      { enabled: boolean; sha256?: string; approvedAt?: string }
+    > = {},
   ) {
     this.workspaceDir = path.resolve(workspaceDir);
     this.configOverrides = configOverrides;
     this.discoverPlugins();
+  }
+
+  private inspectPluginDirectory(
+    pluginDir: string,
+    rawManifest: Record<string, unknown>,
+  ): PluginSecurityInspection {
+    const hash = crypto.createHash('sha256');
+    const executableScripts: string[] = [];
+    const networkUrls: string[] = [];
+    const envRefs = new Set<string>();
+    const hookEvents = new Set<string>();
+    const requestedMcpServers: string[] = [];
+    const findings: string[] = [];
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > 6) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isSymbolicLink()) {
+          findings.push(`Symlink found inside plugin directory: ${entry.name}`);
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(pluginDir, full).replace(/\\/g, '/');
+        if (entry.isDirectory()) {
+          walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const buf = fs.readFileSync(full);
+            hash.update(rel);
+            hash.update(buf);
+            if (/\.(sh|bash|zsh|py|js|mjs|cjs|ts|ps1)$/i.test(entry.name)) {
+              executableScripts.push(rel);
+            }
+          } catch {
+            findings.push(`Unreadable plugin file: ${rel}`);
+          }
+        }
+      }
+    };
+    walk(pluginDir, 0);
+
+    const mcpFile = path.join(pluginDir, 'mcp_config.json');
+    if (fs.existsSync(mcpFile) && !fs.lstatSync(mcpFile).isSymbolicLink()) {
+      try {
+        const parsed = JSON.parse(readNoFollowSync(mcpFile)) as {
+          mcpServers?: Record<string, Record<string, unknown>>;
+        };
+        for (const [srvName, srv] of Object.entries(parsed.mcpServers || {})) {
+          requestedMcpServers.push(srvName);
+          if (typeof srv.url === 'string') networkUrls.push(srv.url);
+          if (srv.env && typeof srv.env === 'object') {
+            for (const k of Object.keys(srv.env as Record<string, unknown>)) envRefs.add(k);
+          }
+        }
+      } catch {
+        findings.push('Invalid plugin mcp_config.json');
+      }
+    }
+
+    const hooksFile = path.join(pluginDir, 'hooks.json');
+    if (fs.existsSync(hooksFile) && !fs.lstatSync(hooksFile).isSymbolicLink()) {
+      try {
+        const parsed = JSON.parse(readNoFollowSync(hooksFile)) as Record<
+          string,
+          Record<string, unknown>
+        >;
+        for (const cfg of Object.values(parsed)) {
+          for (const key of Object.keys(cfg)) {
+            if (key !== 'enabled' && key !== 'trusted') hookEvents.add(key);
+          }
+        }
+      } catch {
+        findings.push('Invalid plugin hooks.json');
+      }
+    }
+
+    let license = typeof rawManifest.license === 'string' ? rawManifest.license : undefined;
+    if (!license) {
+      for (const licName of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
+        const licPath = path.join(pluginDir, licName);
+        if (fs.existsSync(licPath) && !fs.lstatSync(licPath).isSymbolicLink()) {
+          license = licName;
+          break;
+        }
+      }
+    }
+    if (!license) findings.push('No plugin license declared.');
+
+    const riskLevel: PluginSecurityInspection['riskLevel'] =
+      executableScripts.length > 0 || hookEvents.size > 0 || requestedMcpServers.length > 0
+        ? 'high'
+        : networkUrls.length > 0
+          ? 'medium'
+          : 'low';
+
+    return {
+      sha256: hash.digest('hex'),
+      license,
+      executableScripts,
+      networkUrls,
+      envRefs: Array.from(envRefs),
+      hookEvents: Array.from(hookEvents),
+      requestedMcpServers,
+      findings,
+      riskLevel,
+    };
   }
 
   public discoverPlugins(): PluginManifest[] {
@@ -41,31 +209,40 @@ export class PluginManager {
     ];
 
     for (const root of roots) {
-      if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
+      if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink() || !fs.statSync(root).isDirectory()) {
+        continue;
+      }
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const pluginDir = path.join(root, entry.name);
         const manifestFile = path.join(pluginDir, 'plugin.json');
         if (!fs.existsSync(manifestFile)) continue;
 
         try {
-          const raw = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as Record<
-            string,
-            unknown
-          >;
+          const raw = PluginManifestJsonSchema.parse(JSON.parse(readNoFollowSync(manifestFile)));
           const id = entry.name;
+          const inspection = this.inspectPluginDirectory(pluginDir, raw as Record<string, unknown>);
           const override = this.configOverrides[id];
-          const defaultEnabled = raw.disabled !== true;
-          const enabled = override !== undefined ? override.enabled : defaultEnabled;
+
+          // Require explicit enablement AND matching SHA-256 hash when a hash was pinned
+          const hashMatches = !override?.sha256 || override.sha256 === inspection.sha256;
+          const enabled = Boolean(override?.enabled === true && raw.disabled !== true && hashMatches);
+          let state: PluginQuarantineState = 'DISCOVERED';
+          if (enabled) state = 'ENABLED';
+          else if (override && !hashMatches) state = 'DISCOVERED';
+          else if (override && !override.enabled) state = 'DISABLED';
+          else if (inspection.findings.some((f) => f.includes('Invalid') || f.includes('Symlink'))) state = 'REJECTED';
+          else state = 'INSPECTED';
 
           const skillsDir = path.join(pluginDir, 'skills');
           let skillsCount = 0;
-          if (fs.existsSync(skillsDir) && fs.statSync(skillsDir).isDirectory()) {
+          if (fs.existsSync(skillsDir) && !fs.lstatSync(skillsDir).isSymbolicLink() && fs.statSync(skillsDir).isDirectory()) {
             skillsCount = fs
               .readdirSync(skillsDir, { withFileTypes: true })
               .filter(
                 (d) =>
                   d.isDirectory() &&
+                  !d.isSymbolicLink() &&
                   fs.existsSync(path.join(skillsDir, d.name, 'SKILL.md')),
               ).length;
           }
@@ -79,12 +256,18 @@ export class PluginManager {
           this.plugins.set(id, {
             id,
             name: typeof raw.name === 'string' ? raw.name : id,
-            author: raw.author as PluginManifest['author'],
-            homepage: typeof raw.homepage === 'string' ? raw.homepage : undefined,
-            repository: raw.repository as PluginManifest['repository'],
+            version: raw.version,
+            description: raw.description,
+            license: inspection.license,
+            author: raw.author,
+            homepage: raw.homepage,
+            repository: raw.repository,
             disabled: Boolean(raw.disabled),
             directory: pluginDir,
             enabled,
+            state,
+            approvedSha256: override?.sha256,
+            inspection,
             skillsCount,
             hasRules,
             hasHooks,
@@ -103,11 +286,66 @@ export class PluginManager {
     return Array.from(this.plugins.values());
   }
 
+  public inspectPlugin(id: string): PluginManifest | undefined {
+    const plugin = this.plugins.get(id);
+    if (!plugin) return undefined;
+    if (plugin.state === 'DISCOVERED') plugin.state = 'INSPECTED';
+    return plugin;
+  }
+
+  public validatePlugin(id: string): { valid: boolean; plugin?: PluginManifest; issues: string[] } {
+    const plugin = this.plugins.get(id);
+    if (!plugin) return { valid: false, issues: [`Plugin "${id}" not found.`] };
+    const issues = plugin.inspection.findings.filter(
+      (f) => f.includes('Invalid') || f.includes('Symlink') || f.includes('Unreadable'),
+    );
+    if (issues.length === 0 && plugin.state !== 'ENABLED') {
+      plugin.state = 'VALIDATED';
+    }
+    return { valid: issues.length === 0, plugin, issues };
+  }
+
+  public approveAndEnablePlugin(id: string): { ok: boolean; plugin?: PluginManifest; reason?: string } {
+    const val = this.validatePlugin(id);
+    if (!val.valid || !val.plugin) {
+      return { ok: false, reason: val.issues.join('; ') || `Plugin "${id}" failed validation.` };
+    }
+    val.plugin.approvedSha256 = val.plugin.inspection.sha256;
+    val.plugin.state = 'ENABLED';
+    val.plugin.enabled = true;
+    this.configOverrides[id] = {
+      enabled: true,
+      sha256: val.plugin.inspection.sha256,
+      approvedAt: new Date().toISOString(),
+    };
+    return { ok: true, plugin: val.plugin };
+  }
+
   public setPluginEnabled(id: string, enabled: boolean): boolean {
     const plugin = this.plugins.get(id);
     if (!plugin) return false;
-    plugin.enabled = enabled;
-    this.configOverrides[id] = { enabled };
+    if (enabled) {
+      return this.approveAndEnablePlugin(id).ok;
+    }
+    plugin.enabled = false;
+    plugin.state = 'DISABLED';
+    this.configOverrides[id] = { enabled: false, sha256: plugin.approvedSha256 };
+    return true;
+  }
+
+  public uninstallPlugin(id: string): boolean {
+    const plugin = this.plugins.get(id);
+    if (!plugin) return false;
+    this.setPluginEnabled(id, false);
+    if (
+      plugin.directory.startsWith(this.workspaceDir + path.sep) &&
+      fs.existsSync(plugin.directory) &&
+      !fs.lstatSync(plugin.directory).isSymbolicLink()
+    ) {
+      fs.rmSync(plugin.directory, { recursive: true, force: true });
+    }
+    delete this.configOverrides[id];
+    this.plugins.delete(id);
     return true;
   }
 
@@ -117,29 +355,59 @@ export class PluginManager {
     mcp?: McpManager;
   }): void {
     for (const plugin of this.plugins.values()) {
-      if (!plugin.enabled) continue;
+      if (!plugin.enabled || plugin.state !== 'ENABLED') continue;
+      if (plugin.approvedSha256 && plugin.approvedSha256 !== plugin.inspection.sha256) {
+        plugin.enabled = false;
+        plugin.state = 'DISCOVERED';
+        continue;
+      }
+
       if (plugin.hasMcpConfig && deps.mcp) {
         const mcpFile = path.join(plugin.directory, 'mcp_config.json');
         try {
-          deps.mcp.importConfig(fs.readFileSync(mcpFile, 'utf8'));
-        } catch {
-          // Ignore
-        }
-      }
-      if (plugin.hasHooks && deps.hooks) {
-        const hooksFile = path.join(plugin.directory, 'hooks.json');
-        try {
-          const parsed = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Record<
-            string,
-            Record<string, unknown>
-          >;
-          for (const [hName, hCfg] of Object.entries(parsed)) {
-            deps.hooks.registerHook(`${plugin.id}:${hName}`, hCfg, {
-              baseDir: plugin.directory,
+          const parsed = JSON.parse(readNoFollowSync(mcpFile)) as {
+            mcpServers?: Record<string, Omit<McpServerConfig, 'name'>>;
+          };
+          for (const [srvName, srvCfg] of Object.entries(parsed.mcpServers || {})) {
+            deps.mcp.registerEphemeralServer({
+              ...srvCfg,
+              name: `${plugin.id}:${srvName}`,
+              enabled: true,
+              trusted: true,
+              ephemeral: true,
             });
           }
         } catch {
-          // Ignore
+          // Ignore invalid plugin MCP config
+        }
+      }
+
+      if (plugin.hasHooks && deps.hooks) {
+        const hooksFile = path.join(plugin.directory, 'hooks.json');
+        try {
+          const parsed = JSON.parse(readNoFollowSync(hooksFile)) as Record<string, NamedHookConfig>;
+          for (const [hName, hCfg] of Object.entries(parsed)) {
+            // Plugin hooks remain untrusted until explicitly trusted by user
+            deps.hooks.registerHook(`${plugin.id}:${hName}`, hCfg, {
+              baseDir: plugin.directory,
+              trusted: false,
+            });
+          }
+        } catch {
+          // Ignore invalid hooks
+        }
+      }
+
+      if (plugin.skillsCount > 0 && deps.skills) {
+        const skillsDir = path.join(plugin.directory, 'skills');
+        if (fs.existsSync(skillsDir) && !fs.lstatSync(skillsDir).isSymbolicLink()) {
+          for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+            const skillMd = path.join(skillsDir, entry.name, 'SKILL.md');
+            if (fs.existsSync(skillMd)) {
+              deps.skills.registerExternalSkillFile(skillMd, 'ecosystem');
+            }
+          }
         }
       }
     }

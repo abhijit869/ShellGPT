@@ -1,7 +1,9 @@
 import { ClaudeConfigCompatibilityEngine, type CompatibilityMode } from '../../claude-compat/src/index.ts';
+import { sanitizeUntrustedContent } from '@shellgpt/permissions';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 
 export interface SkillDefinition {
@@ -15,6 +17,9 @@ export interface SkillDefinition {
   dependencies?: string[];
   fullContent?: string; // Loaded on-demand via progressive disclosure
 }
+
+const SAFE_SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_SKILL_BYTES = 256 * 1024;
 
 export const NATIVE_SKILL_CATALOG: Array<{
   name: string;
@@ -88,6 +93,27 @@ export const NATIVE_SKILL_CATALOG: Array<{
   },
 ];
 
+function discoverDynamicReaSkillsDir(): string | undefined {
+  try {
+    const reaBin = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['rea'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .trim()
+      .split(/\r?\n/)[0];
+    if (!reaBin) return undefined;
+    const real = fs.realpathSync(reaBin);
+    const candidate = path.resolve(path.dirname(real), '..', 'skills');
+    if (fs.existsSync(candidate) && !fs.lstatSync(candidate).isSymbolicLink()) {
+      return candidate;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export class SkillManager {
   private readonly workspaceDir: string;
   private readonly bundledSkillsDir: string;
@@ -128,23 +154,44 @@ export class SkillManager {
     }
   }
 
+  private safeReadSkillFile(filePath: string): string {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked skill file: ${filePath}`);
+    }
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_SKILL_BYTES) {
+        throw new Error(`Skill file exceeds safety limits: ${filePath}`);
+      }
+      return fs.readFileSync(fd, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   private parseSkillFile(
     filePath: string,
     namespace: SkillDefinition['namespace'],
   ): SkillDefinition | undefined {
     if (!fs.existsSync(filePath)) return undefined;
     try {
-      const raw = fs.readFileSync(filePath, 'utf8');
+      const raw = this.safeReadSkillFile(filePath);
       const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(raw);
       let name = path.basename(path.dirname(filePath));
       let description = 'ShellGPT skill workflow';
       let version = '1.0.0';
 
       if (fmMatch) {
-        const parsed = YAML.parse(fmMatch[1]) as Record<string, unknown>;
-        if (typeof parsed?.name === 'string') name = parsed.name;
-        if (typeof parsed?.description === 'string') description = parsed.description;
-        if (typeof parsed?.version === 'string') version = parsed.version;
+        const doc = YAML.parseDocument(fmMatch[1], { uniqueKeys: true });
+        if (doc.errors.length === 0) {
+          const parsed = doc.toJS({ maxAliasCount: 20 }) as Record<string, unknown> | null;
+          if (parsed && !Object.keys(parsed).some((k) => ['__proto__', 'prototype', 'constructor'].includes(k))) {
+            if (typeof parsed.name === 'string') name = parsed.name;
+            if (typeof parsed.description === 'string') description = parsed.description;
+            if (typeof parsed.version === 'string') version = parsed.version;
+          }
+        }
       }
 
       return {
@@ -160,20 +207,32 @@ export class SkillManager {
     }
   }
 
+  public registerExternalSkillFile(
+    filePath: string,
+    namespace: SkillDefinition['namespace'] = 'ecosystem',
+  ): SkillDefinition | undefined {
+    const parsed = this.parseSkillFile(filePath, namespace);
+    if (parsed) {
+      this.skills.set(parsed.name, parsed);
+    }
+    return parsed;
+  }
+
   public discoverAll(): SkillDefinition[] {
     this.skills.clear();
 
-    const searchRoots: Array<{ dir: string; namespace: SkillDefinition['namespace'] }> = [
-      {
-        dir: '/usr/local/share/nvm/versions/node/v24.22.2/lib/node_modules/rea-agents/skills',
-        namespace: 'ecosystem',
-      },
+    const searchRoots: Array<{ dir: string; namespace: SkillDefinition['namespace'] }> = [];
+    const dynamicReaSkills = discoverDynamicReaSkillsDir();
+    if (dynamicReaSkills) {
+      searchRoots.push({ dir: dynamicReaSkills, namespace: 'ecosystem' });
+    }
+    searchRoots.push(
       { dir: path.join(os.homedir(), '.gemini', 'config', 'skills'), namespace: 'global' },
       { dir: path.join(os.homedir(), '.shellgpt', 'skills'), namespace: 'global' },
       { dir: this.bundledSkillsDir, namespace: 'bundled' },
       { dir: path.join(this.workspaceDir, '.agents', 'skills'), namespace: 'workspace' },
       { dir: path.join(this.workspaceDir, '.shellgpt', 'skills'), namespace: 'workspace' },
-    ];
+    );
 
     if (this.compatibilityMode === 'claude-compatible' || this.compatibilityMode === 'hybrid') {
       for (const entry of new ClaudeConfigCompatibilityEngine(this.workspaceDir).inventory({ global: true })) {
@@ -184,13 +243,14 @@ export class SkillManager {
     }
 
     for (const root of searchRoots) {
-      if (!fs.existsSync(root.dir) || !fs.statSync(root.dir).isDirectory()) continue;
+      if (!fs.existsSync(root.dir) || fs.lstatSync(root.dir).isSymbolicLink() || !fs.statSync(root.dir).isDirectory()) {
+        continue;
+      }
       for (const entry of fs.readdirSync(root.dir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const skillMd = path.join(root.dir, entry.name, 'SKILL.md');
         const parsed = this.parseSkillFile(skillMd, root.namespace);
         if (parsed) {
-          // Higher priority roots (later in list) override earlier ones
           this.skills.set(parsed.name, parsed);
         }
       }
@@ -211,11 +271,19 @@ export class SkillManager {
   }
 
   /**
-   * Progressive disclosure: returns only names and descriptions for prompt injection.
+   * Progressive disclosure: neutralizes prompt injection in non-bundled workspace/ecosystem skill descriptions.
    */
   public getProgressiveDisclosureSummary(): string {
     const active = this.listSkills().filter((s) => s.enabled);
-    return active.map((s) => `- ${s.name} (${s.namespace}): ${s.description}`).join('\n');
+    return active
+      .map((s) => {
+        if (s.namespace === 'bundled') {
+          return `- ${s.name} (${s.namespace}): ${s.description}`;
+        }
+        const safeDesc = sanitizeUntrustedContent(s.description, `skill:${s.name}`).sanitized;
+        return `- ${s.name} (${s.namespace}): ${safeDesc}`;
+      })
+      .join('\n');
   }
 
   /**
@@ -225,7 +293,11 @@ export class SkillManager {
     const skill = this.skills.get(name);
     if (!skill || !skill.enabled) return undefined;
     if (!skill.fullContent && fs.existsSync(skill.filePath)) {
-      skill.fullContent = fs.readFileSync(skill.filePath, 'utf8');
+      const raw = this.safeReadSkillFile(skill.filePath);
+      skill.fullContent =
+        skill.namespace === 'bundled'
+          ? raw
+          : sanitizeUntrustedContent(raw, `skill:${skill.name}`).sanitized;
     }
     return skill;
   }
@@ -235,7 +307,16 @@ export class SkillManager {
     description: string;
     instructions: string;
   }): SkillDefinition {
-    const dir = path.join(this.workspaceDir, '.shellgpt', 'skills', params.name);
+    if (!SAFE_SKILL_NAME.test(params.name)) {
+      throw new Error(
+        `Invalid skill name "${params.name}". Skill names must match ${SAFE_SKILL_NAME.source}.`,
+      );
+    }
+    const skillsRoot = path.join(this.workspaceDir, '.shellgpt', 'skills');
+    const dir = path.resolve(skillsRoot, params.name);
+    if (!dir.startsWith(skillsRoot + path.sep)) {
+      throw new Error('Unsafe skill installation path.');
+    }
     fs.mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, 'SKILL.md');
     const content = [

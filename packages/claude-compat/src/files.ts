@@ -59,9 +59,11 @@ export function inventory(root: string, scope: Scope, global = false): ConfigEnt
         entry.data = parsed.values;
         entry.diagnostics.push(...parsed.diagnostics);
       } else if (kind === 'mcp' || kind === 'plugins') {
-        z.record(z.string(), z.unknown()).parse(JSON.parse(text));
+        const parsedJson = z.record(z.string(), z.unknown()).parse(JSON.parse(text));
+        entry.data = parsedJson;
+        entry.text = text;
         entry.status = 'unsupported';
-        entry.diagnostics.push({ source, severity: 'unsupported', message: 'JSON syntax validated; runtime schema translation and activation require a later milestone.' });
+        entry.diagnostics.push({ source, severity: 'unsupported', message: 'JSON syntax validated; requires explicit quarantine approval before activation.' });
       } else {
         const { metadata, body } = parseMarkdown(text);
         const allowed = kind === 'skills' ? ['name', 'description'] : [];

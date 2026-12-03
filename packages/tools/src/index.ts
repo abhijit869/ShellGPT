@@ -1,11 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import * as diff from 'diff';
 import ignoreLib from 'ignore';
-import type { PermissionEngine } from '@shellgpt/permissions';
-import type { MemoryManager } from '@shellgpt/memory';
+import { z } from 'zod';
+import { sanitizeUntrustedContent, type PermissionEngine } from '@shellgpt/permissions';
+import { runSandboxedProcess, type NetworkPolicy } from '@shellgpt/sandbox';
+import type { MemoryManager, TaskPlanStep } from '@shellgpt/memory';
 
 export interface CommandExecutionResult {
   commandLine: string;
@@ -13,7 +15,9 @@ export interface CommandExecutionResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  cancelled?: boolean;
   durationMs: number;
+  isolationApplied?: string[];
 }
 
 export interface GitStatusSummary {
@@ -24,6 +28,7 @@ export interface GitStatusSummary {
   modified: string[];
   staged: string[];
   untracked: string[];
+  unmerged: string[];
 }
 
 export interface SymbolLocation {
@@ -33,6 +38,73 @@ export interface SymbolLocation {
   line: number;
   signature: string;
 }
+
+export const NATIVE_TOOL_SCHEMAS = {
+  read_file: z.object({
+    path: z.string().min(1),
+    start_line: z.number().int().positive().optional(),
+    end_line: z.number().int().positive().optional(),
+  }),
+  write_file: z.object({
+    path: z.string().min(1),
+    content: z.string(),
+  }),
+  edit_file: z.object({
+    path: z.string().min(1),
+    target: z.string().min(1),
+    replacement: z.string(),
+  }),
+  multi_edit: z.object({
+    path: z.string().min(1),
+    edits: z
+      .array(
+        z.object({
+          target: z.string().min(1),
+          replacement: z.string(),
+        }),
+      )
+      .min(1),
+  }),
+  delete_file: z.object({
+    path: z.string().min(1),
+  }),
+  notebook_edit: z.object({
+    path: z.string().min(1),
+    cell_index: z.number().int().nonnegative(),
+    source: z.string(),
+    cell_type: z.enum(['code', 'markdown', 'raw']).optional(),
+  }),
+  glob_files: z.object({
+    pattern: z.string().default('**/*'),
+  }),
+  grep_content: z.object({
+    query: z.string().min(1),
+    file_filter: z.string().optional(),
+    max_matches: z.number().int().positive().max(500).optional(),
+  }),
+  list_directory: z.object({
+    path: z.string().default('.'),
+  }),
+  run_command: z.object({
+    command: z.string().min(1),
+    cwd: z.string().optional(),
+    timeout_ms: z.number().int().positive().max(300000).optional(),
+  }),
+  web_fetch: z.object({
+    url: z.string().url(),
+    timeout_ms: z.number().int().positive().max(30000).optional(),
+  }),
+  todo_write: z.object({
+    title: z.string().min(1),
+    items: z.array(
+      z.object({
+        id: z.string().min(1),
+        title: z.string().min(1),
+        status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']),
+      }),
+    ),
+  }),
+} as const;
 
 export class CodingToolkit {
   private readonly workspaceDir: string;
@@ -64,6 +136,13 @@ export class CodingToolkit {
       description,
       riskLevel,
     });
+    if (
+      decision.allowed &&
+      (category === 'read_file' || category === 'write_file' || category === 'delete_file') &&
+      !this.permissions.canReadPath(target)
+    ) {
+      throw new Error('Permission denied: file path changed or became unsafe during authorization.');
+    }
     if (!decision.allowed) {
       throw new Error(`Permission denied (${decision.decision}): ${decision.reason}`);
     }
@@ -84,7 +163,7 @@ export class CodingToolkit {
     if (!fs.existsSync(absPath)) {
       throw new Error(`File not found: ${targetPath}`);
     }
-    const raw = fs.readFileSync(absPath, 'utf8');
+    const raw = this.permissions.safeReadFileSync(absPath).toString('utf8');
     const lines = raw.split(/\r?\n/);
     const start = Math.max(1, options.startLine ?? 1);
     const end = Math.min(lines.length, options.endLine ?? lines.length);
@@ -119,8 +198,7 @@ export class CodingToolkit {
       checkpointId = cp.id;
     }
 
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, content, 'utf8');
+    this.permissions.safeWriteFileSync(absPath, content);
     return {
       path: path.relative(this.workspaceDir, absPath),
       bytesWritten: Buffer.byteLength(content, 'utf8'),
@@ -146,7 +224,7 @@ export class CodingToolkit {
     if (!fs.existsSync(absPath)) {
       throw new Error(`File not found: ${targetPath}`);
     }
-    const original = fs.readFileSync(absPath, 'utf8');
+    const original = this.permissions.safeReadFileSync(absPath).toString('utf8');
     if (!original.includes(targetString)) {
       throw new Error(`Target string not found in ${targetPath}`);
     }
@@ -163,7 +241,7 @@ export class CodingToolkit {
 
     const parts = original.split(targetString);
     const updated = parts.join(replacementString);
-    fs.writeFileSync(absPath, updated, 'utf8');
+    this.permissions.safeWriteFileSync(absPath, updated);
 
     const rel = path.relative(this.workspaceDir, absPath);
     const diffPreview = diff.createTwoFilesPatch(rel, rel, original, updated);
@@ -171,6 +249,129 @@ export class CodingToolkit {
       path: rel,
       replacements: parts.length - 1,
       diffPreview,
+      checkpointId,
+    };
+  }
+
+  public async multiEdit(
+    targetPath: string,
+    edits: Array<{ target: string; replacement: string }>,
+    options: { actor?: string; sessionId?: string } = {},
+  ): Promise<{ path: string; editsApplied: number; diffPreview: string; checkpointId?: string }> {
+    if (edits.length === 0) {
+      throw new Error('multiEdit requires at least one edit.');
+    }
+    const absPath = path.resolve(this.workspaceDir, targetPath);
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'write_file',
+      absPath,
+      `Multi-edit ${targetPath} (${edits.length} edits)`,
+      'medium',
+    );
+
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`File not found: ${targetPath}`);
+    }
+    const original = this.permissions.safeReadFileSync(absPath).toString('utf8');
+    let updated = original;
+    for (const e of edits) {
+      if (!updated.includes(e.target)) {
+        throw new Error(`MultiEdit target snippet not found in ${targetPath}: "${e.target.slice(0, 60)}"`);
+      }
+      updated = updated.split(e.target).join(e.replacement);
+    }
+
+    let checkpointId: string | undefined;
+    if (this.memory && options.sessionId) {
+      const cp = this.memory.createCheckpoint(
+        options.sessionId,
+        `Before multiEdit ${targetPath}`,
+        [targetPath],
+      );
+      checkpointId = cp.id;
+    }
+
+    this.permissions.safeWriteFileSync(absPath, updated);
+    const rel = path.relative(this.workspaceDir, absPath);
+    return {
+      path: rel,
+      editsApplied: edits.length,
+      diffPreview: diff.createTwoFilesPatch(rel, rel, original, updated),
+      checkpointId,
+    };
+  }
+
+  public async deleteFile(
+    targetPath: string,
+    options: { actor?: string; sessionId?: string } = {},
+  ): Promise<{ path: string; deleted: boolean; checkpointId?: string }> {
+    const absPath = path.resolve(this.workspaceDir, targetPath);
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'delete_file',
+      absPath,
+      `Delete file ${targetPath}`,
+      'critical',
+    );
+    if (!fs.existsSync(absPath) || fs.lstatSync(absPath).isSymbolicLink()) {
+      throw new Error(`File not found or unsafe path: ${targetPath}`);
+    }
+    let checkpointId: string | undefined;
+    if (this.memory && options.sessionId) {
+      const cp = this.memory.createCheckpoint(
+        options.sessionId,
+        `Before delete ${targetPath}`,
+        [targetPath],
+      );
+      checkpointId = cp.id;
+    }
+    fs.unlinkSync(absPath);
+    return {
+      path: path.relative(this.workspaceDir, absPath),
+      deleted: true,
+      checkpointId,
+    };
+  }
+
+  public async notebookEdit(
+    targetPath: string,
+    cellIndex: number,
+    source: string,
+    options: { cellType?: 'code' | 'markdown' | 'raw'; actor?: string; sessionId?: string } = {},
+  ): Promise<{ path: string; cellIndex: number; checkpointId?: string }> {
+    const absPath = path.resolve(this.workspaceDir, targetPath);
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'write_file',
+      absPath,
+      `Edit notebook ${targetPath} cell ${cellIndex}`,
+      'medium',
+    );
+    const raw = this.permissions.safeReadFileSync(absPath).toString('utf8');
+    const nb = JSON.parse(raw) as {
+      cells?: Array<{ cell_type?: string; source?: string[] | string }>;
+    };
+    if (!Array.isArray(nb.cells) || cellIndex < 0 || cellIndex >= nb.cells.length) {
+      throw new Error(`Notebook cell index ${cellIndex} out of bounds for ${targetPath}.`);
+    }
+    let checkpointId: string | undefined;
+    if (this.memory && options.sessionId) {
+      const cp = this.memory.createCheckpoint(
+        options.sessionId,
+        `Before notebookEdit ${targetPath}`,
+        [targetPath],
+      );
+      checkpointId = cp.id;
+    }
+    nb.cells[cellIndex].source = source.split('\n').map((l, idx, arr) => (idx < arr.length - 1 ? l + '\n' : l));
+    if (options.cellType) {
+      nb.cells[cellIndex].cell_type = options.cellType;
+    }
+    this.permissions.safeWriteFileSync(absPath, JSON.stringify(nb, null, 2) + '\n');
+    return {
+      path: path.relative(this.workspaceDir, absPath),
+      cellIndex,
       checkpointId,
     };
   }
@@ -189,7 +390,9 @@ export class CodingToolkit {
       'medium',
     );
 
-    const original = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '';
+    const original = fs.existsSync(absPath)
+      ? this.permissions.safeReadFileSync(absPath).toString('utf8')
+      : '';
     const patched = diff.applyPatch(original, unifiedPatch);
     if (patched === false) {
       throw new Error(`Patch failed to apply cleanly to ${targetPath}.`);
@@ -205,8 +408,7 @@ export class CodingToolkit {
       checkpointId = cp.id;
     }
 
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, patched, 'utf8');
+    this.permissions.safeWriteFileSync(absPath, patched);
     return {
       path: path.relative(this.workspaceDir, absPath),
       applied: true,
@@ -216,10 +418,20 @@ export class CodingToolkit {
 
   public searchFiles(pattern = ''): string[] {
     const ig = ignoreLib();
-    ig.add(['.git', 'node_modules', '__pycache__', '.shellgpt/logs', 'dist']);
+    ig.add([
+      '.git',
+      'node_modules',
+      '__pycache__',
+      '.shellgpt/logs',
+      '.shellgpt/worktrees',
+      '.shellgpt/*.db',
+      '.shellgpt/*.db-*',
+      '.shellgpt/otel-*.jsonl',
+      'dist',
+    ]);
     const gitignorePath = path.join(this.workspaceDir, '.gitignore');
-    if (fs.existsSync(gitignorePath)) {
-      ig.add(fs.readFileSync(gitignorePath, 'utf8'));
+    if (this.permissions.canReadPath(gitignorePath) && fs.existsSync(gitignorePath)) {
+      ig.add(this.permissions.safeReadFileSync(gitignorePath).toString('utf8'));
     }
 
     const results: string[] = [];
@@ -228,9 +440,10 @@ export class CodingToolkit {
     const walk = (dir: string): void => {
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
         const rel = path.relative(this.workspaceDir, full).replace(/\\/g, '/');
-        if (!rel || ig.ignores(rel)) continue;
+        if (!rel || ig.ignores(rel) || !this.permissions.canReadPath(full)) continue;
         if (entry.isDirectory()) {
           walk(full);
         } else if (entry.isFile()) {
@@ -258,9 +471,7 @@ export class CodingToolkit {
       if (matches.length >= maxMatches) break;
       const abs = path.join(this.workspaceDir, rel);
       try {
-        const stat = fs.statSync(abs);
-        if (stat.size > 1024 * 1024) continue; // skip >1MB binary/large files
-        const content = fs.readFileSync(abs, 'utf8');
+        const content = this.permissions.safeReadFileSync(abs, 1024 * 1024).toString('utf8');
         const lines = content.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           if (regex.test(lines[i])) {
@@ -269,7 +480,7 @@ export class CodingToolkit {
           }
         }
       } catch {
-        // Ignore unreadable files
+        // Ignore unreadable, oversized, or protected files
       }
     }
     return matches;
@@ -286,6 +497,10 @@ export class CodingToolkit {
         kind: 'function',
         regex: /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(/,
       },
+      {
+        kind: 'method',
+        regex: /^\s*(?:public|private|protected)\s+(?:async\s+)?([A-Za-z0-9_]+)\s*\(/,
+      },
       { kind: 'function', regex: /^\s*(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/ },
       {
         kind: 'const',
@@ -297,7 +512,7 @@ export class CodingToolkit {
     for (const rel of files) {
       const abs = path.join(this.workspaceDir, rel);
       try {
-        const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        const lines = this.permissions.safeReadFileSync(abs, 512 * 1024).toString('utf8').split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           for (const p of patterns) {
@@ -331,9 +546,9 @@ export class CodingToolkit {
     const pkgJsonPath = path.join(this.workspaceDir, 'package.json');
     let dependencies: Record<string, string> = {};
     let devDependencies: Record<string, string> = {};
-    if (fs.existsSync(pkgJsonPath)) {
+    if (this.permissions.canReadPath(pkgJsonPath) && fs.existsSync(pkgJsonPath)) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+        const pkg = JSON.parse(this.permissions.safeReadFileSync(pkgJsonPath).toString('utf8'));
         dependencies = pkg.dependencies || {};
         devDependencies = pkg.devDependencies || {};
       } catch {
@@ -341,13 +556,15 @@ export class CodingToolkit {
       }
     }
     const reqPath = path.join(this.workspaceDir, 'requirements.txt');
-    const pythonRequirements = fs.existsSync(reqPath)
-      ? fs
-          .readFileSync(reqPath, 'utf8')
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith('#'))
-      : [];
+    const pythonRequirements =
+      this.permissions.canReadPath(reqPath) && fs.existsSync(reqPath)
+        ? this.permissions
+            .safeReadFileSync(reqPath)
+            .toString('utf8')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith('#'))
+        : [];
 
     const packageManager = fs.existsSync(path.join(this.workspaceDir, 'pnpm-workspace.yaml'))
       ? 'pnpm'
@@ -361,6 +578,106 @@ export class CodingToolkit {
     };
   }
 
+  private assertSafeHttpUrl(rawUrl: string): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid URL: "${rawUrl}"`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Blocked unsafe URL protocol "${parsed.protocol}"; only http and https are permitted.`);
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('fe80:')
+    ) {
+      throw new Error(`Blocked access to link-local/cloud metadata host "${host}".`);
+    }
+    if (!this.permissions.isNetworkHostAllowed(parsed.toString())) {
+      throw new Error(
+        `Network access to "${host}" is blocked by network policy (${this.permissions.getNetworkPolicy().policy}).`,
+      );
+    }
+    return parsed;
+  }
+
+  public async webFetch(
+    url: string,
+    options: { timeoutMs?: number; actor?: string; signal?: AbortSignal } = {},
+  ): Promise<{ url: string; status: number; sanitizedContent: string; injectionDetected: boolean }> {
+    options.signal?.throwIfAborted();
+    let currentUrl = this.assertSafeHttpUrl(url);
+    await this.ensurePermission(
+      options.actor || 'shellgpt',
+      'network_request',
+      currentUrl.toString(),
+      `Fetch documentation/URL ${currentUrl.toString()}`,
+      'medium',
+    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      let res = await fetch(currentUrl.toString(), {
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+      let redirects = 0;
+      while (res.status >= 300 && res.status < 400 && redirects < 5) {
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        currentUrl = this.assertSafeHttpUrl(new URL(loc, currentUrl).toString());
+        await this.ensurePermission(
+          options.actor || 'shellgpt',
+          'network_request',
+          currentUrl.toString(),
+          `Follow redirect to ${currentUrl.toString()}`,
+          'medium',
+        );
+        res = await fetch(currentUrl.toString(), {
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+        redirects += 1;
+      }
+      const text = (await res.text()).slice(0, 200_000);
+      const safe = sanitizeUntrustedContent(text, `web:${currentUrl.toString()}`);
+      return {
+        url: currentUrl.toString(),
+        status: res.status,
+        sanitizedContent: safe.sanitized,
+        injectionDetected: safe.injectionDetected,
+      };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  public saveTodoList(
+    sessionId: string,
+    title: string,
+    items: Array<{ id: string; title: string; status: TaskPlanStep['status'] }>,
+  ): void {
+    if (!this.memory) return;
+    this.memory.saveTaskPlan({
+      sessionId,
+      title,
+      steps: items.map((item) => ({
+        id: item.id,
+        title: item.title,
+        assignedAgent: 'shellgpt',
+        status: item.status,
+        files: [],
+      })),
+    });
+  }
+
   public async runCommand(
     commandLine: string,
     options: {
@@ -368,8 +685,17 @@ export class CodingToolkit {
       timeoutMs?: number;
       actor?: string;
       signal?: AbortSignal;
+      networkPolicy?: NetworkPolicy;
+      allowedEnvNames?: string[];
     } = {},
   ): Promise<CommandExecutionResult> {
+    options.signal?.throwIfAborted();
+    const cwd = path.resolve(this.workspaceDir, options.cwd ?? '.');
+    if (!this.permissions.isPathWithinWorkspace(cwd)) {
+      throw new Error(
+        'Permission denied: command working directory is outside the approved workspace or traverses an unsafe path.',
+      );
+    }
     const classification = this.permissions.classifyCommandRisk(commandLine);
     await this.ensurePermission(
       options.actor || 'shellgpt',
@@ -379,77 +705,41 @@ export class CodingToolkit {
       classification.riskLevel,
     );
 
-    const cwd = options.cwd
-      ? path.resolve(this.workspaceDir, options.cwd)
-      : this.workspaceDir;
-    const timeoutMs = options.timeoutMs ?? 60000;
-    const startTime = Date.now();
+    options.signal?.throwIfAborted();
+    if (!this.permissions.isPathWithinWorkspace(cwd)) {
+      throw new Error('Permission denied: command working directory changed during authorization.');
+    }
 
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.NODE_TEST_CONTEXT;
-    delete cleanEnv.SHELLGPT_API_KEY;
+    const shellBin = process.platform === 'win32' ? 'cmd.exe' : '/bin/bash';
+    const shellArgs =
+      process.platform === 'win32' ? ['/d', '/s', '/c', commandLine] : ['-c', commandLine];
 
-    return new Promise<CommandExecutionResult>((resolve) => {
-      const shellBin = process.platform === 'win32' ? 'cmd.exe' : '/bin/bash';
-      const shellArgs =
-        process.platform === 'win32' ? ['/d', '/s', '/c', commandLine] : ['-c', commandLine];
-
-      const child = spawn(shellBin, shellArgs, {
-        cwd,
-        env: cleanEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGKILL');
-      }, timeoutMs);
-
-      if (options.signal) {
-        options.signal.addEventListener(
-          'abort',
-          () => {
-            child.kill('SIGKILL');
-          },
-          { once: true },
-        );
-      }
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({
-          commandLine,
-          exitCode: code,
-          stdout,
-          stderr,
-          timedOut,
-          durationMs: Date.now() - startTime,
-        });
-      });
-
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({
-          commandLine,
-          exitCode: 1,
-          stdout,
-          stderr: stderr + '\n' + err.message,
-          timedOut,
-          durationMs: Date.now() - startTime,
-        });
-      });
+    const mode = this.permissions.getMode();
+    const netPolicy = options.networkPolicy ?? this.permissions.getNetworkPolicy().policy;
+    const res = await runSandboxedProcess({
+      command: shellBin,
+      args: shellArgs,
+      cwd,
+      workspaceRoot: this.workspaceDir,
+      timeoutMs: options.timeoutMs ?? 60000,
+      signal: options.signal,
+      sandboxMode: mode === 'sandbox' ? 'strict' : 'restricted',
+      networkPolicy: netPolicy,
+      envOptions: {
+        allowedEnvNames: options.allowedEnvNames,
+      },
     });
+
+    return {
+      commandLine,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      timedOut: res.timedOut,
+      cancelled: res.cancelled,
+      durationMs: res.durationMs,
+      isolationApplied: res.isolationApplied,
+    };
   }
 
   public gitStatus(): GitStatusSummary {
@@ -473,6 +763,7 @@ export class CodingToolkit {
       const modified: string[] = [];
       const staged: string[] = [];
       const untracked: string[] = [];
+      const unmerged: string[] = [];
 
       for (const line of porcelain.split(/\r?\n/)) {
         if (!line.trim()) continue;
@@ -481,6 +772,12 @@ export class CodingToolkit {
         const file = line.slice(3).trim();
         if (x === '?' && y === '?') {
           untracked.push(file);
+        } else if (
+          (x === 'U' || y === 'U') ||
+          (x === 'A' && y === 'A') ||
+          (x === 'D' && y === 'D')
+        ) {
+          unmerged.push(file);
         } else {
           if (x !== ' ' && x !== '?') staged.push(file);
           if (y !== ' ' && y !== '?') modified.push(file);
@@ -491,10 +788,15 @@ export class CodingToolkit {
         isRepo: true,
         branch,
         headCommit,
-        clean: modified.length === 0 && staged.length === 0 && untracked.length === 0,
+        clean:
+          modified.length === 0 &&
+          staged.length === 0 &&
+          untracked.length === 0 &&
+          unmerged.length === 0,
         modified,
         staged,
         untracked,
+        unmerged,
       };
     } catch {
       return {
@@ -504,6 +806,7 @@ export class CodingToolkit {
         modified: [],
         staged: [],
         untracked: [],
+        unmerged: [],
       };
     }
   }
@@ -544,9 +847,6 @@ export class CodingToolkit {
     }
   }
 
-  /**
-   * Commits changes with diff/file preview and permission check.
-   */
   public async gitCommit(
     message: string,
     filesToStage: string[] = [],
@@ -588,9 +888,6 @@ export class CodingToolkit {
     };
   }
 
-  /**
-   * Creates an isolated Git worktree (or isolated copy fallback if repo has no commits) for parallel write agents.
-   */
   public async createIsolatedWorktree(taskId: string): Promise<{
     worktreeDir: string;
     branchName?: string;
@@ -612,9 +909,163 @@ export class CodingToolkit {
       });
       return { worktreeDir, branchName, isGitWorktree: true };
     } catch {
+      // Fallback: copy safe workspace files so non-git workspaces still have context
       fs.mkdirSync(worktreeDir, { recursive: true });
+      for (const rel of this.searchFiles()) {
+        const src = path.join(this.workspaceDir, rel);
+        const dst = path.join(worktreeDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        try {
+          fs.copyFileSync(src, dst);
+        } catch {
+          // Skip uncopyable files
+        }
+      }
       return { worktreeDir, isGitWorktree: false };
     }
+  }
+
+  /**
+   * Integrates changes produced inside an isolated worktree back into the primary workspace
+   * using patch/diff reconciliation with explicit conflict detection before cleanup.
+   */
+  public async integrateWorktreeChanges(
+    worktreeDir: string,
+    branchName?: string,
+    allowedPaths: string[] = ['.'],
+    actor = 'shellgpt',
+  ): Promise<{ integratedFiles: string[]; conflicts: string[]; ok: boolean }> {
+    const integratedFiles: string[] = [];
+    const conflicts: string[] = [];
+
+    if (!fs.existsSync(worktreeDir)) {
+      return { integratedFiles, conflicts, ok: true };
+    }
+
+    const isAllowedRel = (rel: string): boolean => {
+      if (allowedPaths.length === 0 || allowedPaths.includes('.')) return true;
+      const norm = rel.replace(/\\/g, '/');
+      return allowedPaths.some((ap) => {
+        const clean = ap.replace(/\\/g, '/').replace(/\/+$/, '');
+        return norm === clean || norm.startsWith(clean + '/');
+      });
+    };
+
+    const changedSet = new Set<string>();
+    if (branchName) {
+      let baseCommit = 'HEAD';
+      try {
+        baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: this.workspaceDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() || 'HEAD';
+      } catch {
+        baseCommit = 'HEAD';
+      }
+      try {
+        const committedDiff = execFileSync('git', ['diff', '--name-only', baseCommit], {
+          cwd: worktreeDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        for (const line of committedDiff.split(/\r?\n/)) {
+          const rel = line.trim();
+          if (rel) changedSet.add(rel);
+        }
+      } catch {
+        // Ignore if baseCommit cannot be diffed
+      }
+      try {
+        const porcelain = execFileSync('git', ['status', '--porcelain'], {
+          cwd: worktreeDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        for (const line of porcelain.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const rel = line.slice(3).trim();
+          if (rel) changedSet.add(rel);
+        }
+      } catch {
+        // Ignore
+      }
+    } else {
+      // Non-git fallback worktree copy: compare worktree files against primary workspace
+      const collectRelFiles = (root: string, relDir = ''): string[] => {
+        const absDir = path.join(root, relDir);
+        if (!fs.existsSync(absDir)) return [];
+        const list: string[] = [];
+        for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink() || entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.shellgpt') {
+            continue;
+          }
+          const rel = relDir ? path.posix.join(relDir, entry.name) : entry.name;
+          if (entry.isDirectory()) {
+            list.push(...collectRelFiles(root, rel));
+          } else if (entry.isFile()) {
+            list.push(rel);
+          }
+        }
+        return list;
+      };
+      for (const rel of collectRelFiles(worktreeDir)) {
+        const wtFile = path.join(worktreeDir, rel);
+        const wsFile = path.join(this.workspaceDir, rel);
+        if (!fs.existsSync(wsFile)) {
+          changedSet.add(rel);
+          continue;
+        }
+        try {
+          const wtBuf = fs.readFileSync(wtFile);
+          const wsBuf = this.permissions.safeReadFileSync(wsFile);
+          if (!wtBuf.equals(wsBuf)) {
+            changedSet.add(rel);
+          }
+        } catch {
+          changedSet.add(rel);
+        }
+      }
+    }
+
+    for (const rel of Array.from(changedSet).sort()) {
+      if (rel.startsWith('.shellgpt/')) continue;
+      if (!isAllowedRel(rel)) {
+        conflicts.push(`${rel}: modified outside allowed_paths`);
+        continue;
+      }
+      const wtFile = path.join(worktreeDir, rel);
+      const wsFile = path.join(this.workspaceDir, rel);
+      if (!this.permissions.isPathWithinWorkspace(wsFile) || this.permissions.isPathProtected(wsFile)) {
+        conflicts.push(`${rel}: protected or unsafe target path`);
+        continue;
+      }
+      if (fs.existsSync(wtFile) && fs.lstatSync(wtFile).isSymbolicLink()) {
+        conflicts.push(`${rel}: symlink in worktree refused`);
+        continue;
+      }
+      await this.ensurePermission(
+        actor,
+        fs.existsSync(wtFile) ? 'write_file' : 'delete_file',
+        wsFile,
+        `Integrate worktree change to ${rel}`,
+        fs.existsSync(wtFile) ? 'medium' : 'critical',
+      );
+      if (fs.existsSync(wtFile)) {
+        const wtContent = fs.readFileSync(wtFile);
+        this.permissions.safeWriteFileSync(wsFile, wtContent);
+        integratedFiles.push(rel);
+      } else if (fs.existsSync(wsFile)) {
+        fs.unlinkSync(wsFile);
+        integratedFiles.push(rel);
+      }
+    }
+
+    return {
+      integratedFiles,
+      conflicts,
+      ok: conflicts.length === 0,
+    };
   }
 
   public removeIsolatedWorktree(worktreeDir: string, branchName?: string): void {
@@ -636,9 +1087,6 @@ export class CodingToolkit {
     }
   }
 
-  /**
-   * Glob-style file matching across the workspace (Phase 10).
-   */
   public globFiles(globPattern: string): string[] {
     const allFiles = this.searchFiles();
     if (!globPattern || globPattern === '*' || globPattern === '**/*') {
@@ -654,9 +1102,6 @@ export class CodingToolkit {
     return allFiles.filter((f) => regex.test(f) || f.includes(globPattern.replace(/\*/g, '')));
   }
 
-  /**
-   * Lists directory entries within the approved workspace boundary (Phase 10).
-   */
   public async listDirectory(
     dirPath = '.',
     actor = 'shellgpt',
@@ -671,31 +1116,32 @@ export class CodingToolkit {
       `List directory ${dirPath}`,
       'low',
     );
-    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
-      throw new Error(`Directory not found: ${dirPath}`);
+    if (!fs.existsSync(absDir) || fs.lstatSync(absDir).isSymbolicLink() || !fs.statSync(absDir).isDirectory()) {
+      throw new Error(`Directory not found or unsafe path: ${dirPath}`);
     }
     const entries = fs.readdirSync(absDir, { withFileTypes: true });
-    return entries.map((e) => {
+    const out: Array<{ name: string; path: string; type: 'file' | 'directory'; size: number }> = [];
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
       const full = path.join(absDir, e.name);
+      if (!this.permissions.canReadPath(full)) continue;
       const rel = path.relative(this.workspaceDir, full).replace(/\\/g, '/');
       let size = 0;
       try {
-        size = e.isFile() ? fs.statSync(full).size : 0;
+        size = e.isFile() ? fs.lstatSync(full).size : 0;
       } catch {
         size = 0;
       }
-      return {
+      out.push({
         name: e.name,
         path: rel,
         type: e.isDirectory() ? 'directory' : 'file',
         size,
-      };
-    });
+      });
+    }
+    return out;
   }
 
-  /**
-   * Inspects file metadata, line count, and SHA-256 digest (Phase 10).
-   */
   public async inspectFile(
     targetPath: string,
     actor = 'shellgpt',
@@ -717,7 +1163,7 @@ export class CodingToolkit {
       'low',
     );
     const rel = path.relative(this.workspaceDir, absPath).replace(/\\/g, '/');
-    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+    if (!fs.existsSync(absPath) || fs.lstatSync(absPath).isSymbolicLink() || !fs.statSync(absPath).isFile()) {
       return {
         exists: false,
         path: rel,
@@ -728,8 +1174,8 @@ export class CodingToolkit {
         sha256: '',
       };
     }
-    const stat = fs.statSync(absPath);
-    const buf = fs.readFileSync(absPath);
+    const stat = fs.lstatSync(absPath);
+    const buf = this.permissions.safeReadFileSync(absPath);
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
     const linesCount = buf.toString('utf8').split(/\r?\n/).length;
     return {
@@ -743,9 +1189,6 @@ export class CodingToolkit {
     };
   }
 
-  /**
-   * Lists Git branches and current active branch (Phase 10).
-   */
   public gitBranches(): { current: string; branches: string[] } {
     try {
       const current = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
@@ -768,9 +1211,6 @@ export class CodingToolkit {
     }
   }
 
-  /**
-   * Validates repository merge state and scans workspace files for conflict markers (Phase 10).
-   */
   public gitValidateMerge(): {
     clean: boolean;
     hasConflictMarkers: boolean;
@@ -784,44 +1224,42 @@ export class CodingToolkit {
     for (const rel of files) {
       const abs = path.join(this.workspaceDir, rel);
       try {
-        const stat = fs.statSync(abs);
-        if (stat.size > 512 * 1024) continue;
-        const content = fs.readFileSync(abs, 'utf8');
+        const content = this.permissions.safeReadFileSync(abs, 512 * 1024).toString('utf8');
         if (markerRegex.test(content)) {
           conflictingFiles.push(rel);
         }
       } catch {
-        // Ignore
+        // Ignore oversized/protected files
       }
     }
 
     const status = this.gitStatus();
-    const hasConflictMarkers = conflictingFiles.length > 0;
+    for (const u of status.unmerged) {
+      if (!conflictingFiles.includes(u)) conflictingFiles.push(u);
+    }
+
+    const mergeHead = fs.existsSync(path.join(this.workspaceDir, '.git', 'MERGE_HEAD'));
+    const hasConflictMarkers = conflictingFiles.length > 0 || mergeHead;
     return {
       clean: status.clean && !hasConflictMarkers,
       hasConflictMarkers,
       conflictingFiles,
       diagnostic: hasConflictMarkers
-        ? `Detected unresolved merge conflict markers in ${conflictingFiles.length} file(s): ${conflictingFiles.join(', ')}`
+        ? `Detected unresolved merge conflict state/markers (${conflictingFiles.join(', ') || 'MERGE_HEAD present'})`
         : `No merge conflict markers detected (branch: ${status.branch}, clean: ${status.clean}).`,
     };
   }
 
-  /**
-   * Captures a SHA-256 fingerprint map of all workspace files to detect real filesystem modifications
-   * and prevent duplicate modifications during fallback/retry (Phase 5, 7, 12).
-   */
   public snapshotWorkspaceFingerprints(): Map<string, string> {
     const snap = new Map<string, string>();
     for (const rel of this.searchFiles()) {
+      if (rel.startsWith('.shellgpt/')) continue;
       const abs = path.join(this.workspaceDir, rel);
       try {
-        const stat = fs.statSync(abs);
+        const stat = fs.lstatSync(abs);
         if (stat.size <= 512 * 1024) {
-          const hash = crypto
-            .createHash('sha256')
-            .update(fs.readFileSync(abs))
-            .digest('hex');
+          const buf = this.permissions.safeReadFileSync(abs, 512 * 1024);
+          const hash = crypto.createHash('sha256').update(buf).digest('hex');
           snap.set(rel, hash);
         } else {
           snap.set(rel, `${stat.size}:${stat.mtimeMs}`);
@@ -852,10 +1290,8 @@ export class CodingToolkit {
   }
 
   /**
-   * Automated Validation Pipeline (Phase 12):
-   * Inspects modified files, runs configured lint/typecheck/test/build steps,
-   * never claims a command passed unless it genuinely executed with exitCode === 0,
-   * and reports unconfigured/unrun steps as 'not_executed'.
+   * Automated Validation Pipeline: only marks verified=true if at least one verification step
+   * genuinely ran and all executed steps succeeded.
    */
   public async runVerificationPipeline(options: {
     beforeSnapshot?: Map<string, string>;
@@ -912,7 +1348,7 @@ export class CodingToolkit {
         actor: options.actor || 'verification-engine',
         signal: options.signal,
       });
-      const passed = res.exitCode === 0 && !res.timedOut;
+      const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
       const out = (res.stdout + '\n' + res.stderr).trim().slice(0, 2000);
       steps.push({
         step: stepName,
@@ -947,9 +1383,12 @@ export class CodingToolkit {
 
     const anyFailed = steps.some((s) => s.status === 'failed');
     const anyExecuted = steps.some((s) => s.status !== 'not_executed');
+    if (!anyExecuted) {
+      diagnostics.push('No verification commands were configured or executed.');
+    }
 
     return {
-      verified: !anyFailed && (anyExecuted || modifiedFiles.length >= 0),
+      verified: !anyFailed && anyExecuted,
       modifiedFiles,
       steps,
       diagnostics,

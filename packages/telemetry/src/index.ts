@@ -239,14 +239,19 @@ export class TelemetryManager {
     parentSpanId?: string,
   ): TraceSpan {
     const nowNano = (BigInt(Date.now()) * 1000000n).toString();
+    const secrets = this.getSecrets();
+    const safeAttributes: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(attributes)) {
+      safeAttributes[k] = typeof v === 'string' ? redactSecrets(v, secrets) : v;
+    }
     const span: TraceSpan = {
       traceId: this.currentTraceId,
       spanId: crypto.randomBytes(8).toString('hex'),
       parentSpanId,
-      name,
+      name: redactSecrets(name, secrets),
       startTimeUnixNano: nowNano,
       endTimeUnixNano: nowNano,
-      attributes,
+      attributes: safeAttributes,
       status,
     };
     this.spans.push(span);

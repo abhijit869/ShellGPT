@@ -6,18 +6,18 @@
 
 ## Architecture & Autonomous Multi-Agent Runtime (SAOE)
 
-ShellGPT is governed by the **ShellGPT Agent Orchestration Engine (SAOE)**:
-- **Central Control Layer**: Uniform `AgentRuntime` lifecycle (`initialize`, `checkAvailability`, `checkAuthentication`, `getCapabilities`, `createSession`, `resumeSession`, `executeTask`, `streamTask`, `cancelTask`, `getStatus`, `dispose`).
-- **4 Execution Modes**:
-  - **Mode A (Custom API / Asemprotic Gateway)**: Primary controller when configured with automatic fallback without duplicate edits.
-  - **Mode B (Antigravity Primary Brain)**: Autonomous Google Antigravity controller delegating coding tasks to Codex.
-  - **Mode C (Codex Primary Brain)**: Autonomous OpenAI Codex controller delegating architecture/research to Antigravity.
+ShellGPT is governed by the central **ShellGPT Agent Orchestration Engine (`ShellGPTOrchestrator` / SAOE)**:
+- **Central Control & Sandbox Kernel**: Uniform `AgentRuntime` lifecycle, `PermissionEngine` (`read-only`, `ask`, `workspace-write`, `trusted-automation`, `sandbox` with `O_NOFOLLOW` descriptor I/O and network policy), and `@shellgpt/sandbox` (`buildScopedEnv` positive env allowlists, detached PGID tree termination, proxy blackholes).
+- **5 Execution Modes**:
+  - **Mode A (Custom API / Universal Provider Gateway)**: 8-round tool loop (`NATIVE_TOOL_SCHEMAS`, `multi_edit`, `delete_file`, `notebook_edit`, `web_fetch`, `todo_write`) across 18+ provider profiles with multi-key `CredentialProfile` budget failover (`Gemini`, `Anthropic`, `Azure OpenAI`, `OpenAI`, `Asemprotic`, etc.).
+  - **Mode B (Antigravity Primary Brain)**: Google Antigravity controller delegating implementation tasks to Codex.
+  - **Mode C (Codex Primary Brain)**: OpenAI Codex controller delegating architecture/research to Antigravity.
   - **Mode D (Local Model Recovery)**: Ollama, vLLM, LM Studio, or llama.cpp offline recovery.
-- **Bidirectional Agent Delegation (`delegate_to_agent`)**:
-  - Antigravity ↔ Codex with `DelegationSafetyGuard` enforcing max recursion depth, duplicate task detection, session budget ceilings, and post-task SHA-256 filesystem fingerprint diff verification.
-- **Task State Machine & Crash Recovery**: Durable transitions (`CREATED` → `QUEUED` → `RUNNING` → `VERIFYING` → `COMPLETED`, plus `WAITING_FOR_PERMISSION`, `BLOCKED`, `FAILED`, `CANCELLED`, `RECOVERING`). Safely marks orphaned tasks as `FAILED` on restart without false active claims.
-- **First-Class REA Reverse-Engineering MCP**: 263 tools and 6 prompts discovered and invoked via live Stdio MCP client (`rizin`, `cutter`, `gdb`, `frida`, `adb`, `jeb`, `apktool`).
-- **5-Tier Security & Permission Policy**: `read-only`, `ask`, `workspace-write`, `trusted-automation`, `sandbox` with secret redaction and path containment.
+  - **Mode E (Hermes Agent ACP)**: Managed Hermes Agent integration over ACP stdio JSON-RPC (`@shellgpt/adapters-hermes`) and safe config/skill dry-run importer (`@shellgpt/hermes-bridge`).
+- **Bidirectional Agent Delegation (`delegate_to_agent`) & ShellGPT MCP Server**:
+  - Antigravity ↔ Codex ↔ Hermes via `DelegationSafetyGuard` (depth/budget ceilings), `tool_effects` SQLite idempotency ledger, git worktree patch integration, and `ShellGPTMcpServer` (`@shellgpt/mcp-server`).
+- **First-Class REA & MCP Integration**: Native `@modelcontextprotocol/client` v2.3.1 (trust-gated workspace configs, `ask`-mode enforcement, tag-breakout sanitization) and dynamic `morluto/rea` integration.
+- **Claude & Hermes Compatibility Engine**: `native`, `claude-compatible`, `hybrid`, and `migration` modes (`shellgpt compat scan|validate|diff`, `shellgpt import claude|hermes --dry-run`).
 - **Real Verification Engine**: `runVerificationPipeline` validates git diffs, linting, compilation, and test execution before completing tasks.
 - **Machine-Readable Implementation Status**: Tracked at [`docs/implementation-status.json`](docs/implementation-status.json).
 
@@ -33,13 +33,24 @@ ShellGPT is governed by the **ShellGPT Agent Orchestration Engine (SAOE)**:
 # 2. Launch interactive Terminal UI
 ./bin/shellgpt
 
-# 3. Select Primary Brain or Inspect Brain Status
+# 3. Select Primary Brain, Explain Routing, or Inspect Agents
 ./bin/shellgpt brain status
+./bin/shellgpt route explain
 ./bin/shellgpt brain antigravity
 ./bin/shellgpt brain codex
-./bin/shellgpt brain auto
+./bin/shellgpt brain hermes
 
-# 4. Run REA reverse-engineering diagnostics & analysis via live MCP (263 tools)
+# 4. Credential Profiles, Compatibility, Provenance & Security
+./bin/shellgpt profile add work openai OPENAI_API_KEY 10 25
+./bin/shellgpt profile list
+./bin/shellgpt compat validate
+./bin/shellgpt compat diff
+./bin/shellgpt import claude --dry-run --project
+./bin/shellgpt import hermes --dry-run
+./bin/shellgpt upstream check
+./bin/shellgpt security
+
+# 5. Run REA reverse-engineering diagnostics & analysis via MCP (when rea is installed)
 ./bin/shellgpt rea status
 ./bin/shellgpt rea engines
 ./bin/shellgpt rea analyze
@@ -61,20 +72,27 @@ npm run test:all
 
 | Command | Action |
 | --- | --- |
-| `/brain <mode>` | Switch brain (`auto`, `antigravity`, `codex`, `api`, `local`, `status`, `fallback`, `reset`) |
-| `/agent <mode>` | Switch agent (`antigravity`, `codex`, `auto`) |
-| `/rea <subcmd>` | REA integration (`status`, `engines`, `analyze`) |
+| `/brain <mode>` | Switch brain (`auto`, `antigravity`, `codex`, `hermes`, `api`, `local`, `status`, `fallback`, `reset`) |
+| `/route explain` | Explain model/provider eligibility and routing selection |
+| `/profile <subcmd>` | Manage named credential profiles, budgets, and revocation (`list`, `add`, `use`, `budget`, `revoke`) |
+| `/agent <mode>` | Switch or inspect agents (`antigravity`, `codex`, `hermes`, `auto`, `status`, `route`) |
+| `/compat` / `/import` | Run Claude/Hermes compatibility diagnostics and dry-run imports |
+| `/plugin` / `/hooks` | Inspect, approve, enable/disable, or SHA-pin plugins & lifecycle hooks |
+| `/rea <subcmd>` | REA integration (`status`, `engines`, `analyze`, `report`) |
+| `/diff` / `/review` | Show workspace git diff or automated static code/security review |
 | `/session <subcmd>` | Session management (`list`, `new <title>`, `rename <id> <title>`, `search <query>`) |
 | `/permissions <mode>` | Switch permissions (`read-only`, `ask`, `workspace-write`, `trusted-automation`, `sandbox`) |
+| `/verify` / `/security` | Run verification pipeline or inspect sandbox/security posture |
 | `/doctor` | Run diagnostic self-check on all runtimes, MCP, and providers |
-| `/help` | List available slash commands and keybindings |
+| `/help` | List all available slash commands and themes (`NO_COLOR` supported) |
 
 ### Documentation
 
-- **[Implementation Status (Machine-Readable)](docs/implementation-status.json)** — Detailed inventory of all 6 feature categories and runtime environment detection.
-- **[Architecture Guide](docs/ARCHITECTURE.md)** — Control layer, 4 execution modes, 7-tier routing engine, canonical task delegation envelope, and instruction precedence bridge.
-- **[Feature Implementation Matrix](docs/FEATURE_MATRIX.md)** — Verified status of every subsystem (`Implemented`, `Tested`, `Requires configuration`).
-- **[Installation, Configuration & Troubleshooting](docs/TROUBLESHOOTING.md)** — Configuring Asemprotic, OpenAI/Anthropic/Gemini/Local backends, sandbox diagnostics, and REA engines.
+- **[Implementation Status (Machine-Readable)](docs/implementation-status.json)** — Detailed inventory of modules, subsystems, and runtime environment detection.
+- **[Architecture Guide](docs/ARCHITECTURE.md)** — Control layer, 5 execution modes (Modes A–E), 7-tier routing engine, canonical task delegation envelope, and instruction precedence bridge.
+- **[Feature Implementation Matrix](docs/FEATURE_MATRIX.md)** — Verified status of every subsystem (`Tested`, `Requires configuration`, `Blocked`).
+- **[Installation, Cross-Platform Setup & Troubleshooting](docs/TROUBLESHOOTING.md)** — Configuring Asemprotic, OpenAI/Anthropic/Gemini/Hermes/Local backends, multi-key profiles, sandbox diagnostics, and known limitations.
+- **[Release Readiness](docs/RELEASE_READINESS.md)** — Environment verification gates, release blockers, and `RED_TEAM_REPORT.md` links.
 
 ---
 
